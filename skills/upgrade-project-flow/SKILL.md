@@ -11,11 +11,15 @@ Once a real task ID or queued `clientThreadId` exists, the upgrade task owns pla
 
 All visible task creation omits `model` and `thinking`, following Codex defaults rather than role-based overrides.
 
-## Guided project coding
+## Reviewed project coding
 
-The installed workflow uses one project-coding arrangement: the user writes code, while Codex provides small code proposals in chat and performs inspection and self-tests on the actual edited files. Each round covers one small goal and waits for explicit continuation; questions stay at the current goal. Other project operations are instructions for the user. Planning records jointly confirmed architecture before coding, preserving existing decisions; it never creates an automatic-implementation mode. When creating planning prompts, include the deployed protocol's **用户编写与 Codex 指导** section and the resolved `pluginRoot/skills/guided-coding/SKILL.md` path for architecture and later coding guidance. A missing skill catalog does not authorize direct source edits; the deployed protocol retains the essential rules.
+Before project implementation, the owning planning/execution task displays a complete code-structure document in chat using concise Mermaid diagrams and tables. Unapproved structure drafts must not be written into project files, temporary/cache files or full-text project-memory entries. Planning uses its original requirements role, and preserves already confirmed decisions; a broad plan approval is not a code-structure approval.
 
-This arrangement does not suppress explicitly authorized workflow operations: Bootstrap/Upgrade still apply their managed-file transactions, identity and chat mutations, and memory saves through the designated engines/helpers. It grants no authority over unrelated project code or user operations. Preserve existing plan/state and resume the same small goal during recovery rather than restarting or filling in code automatically.
+Explicit approval of the current chat document and scope allows the owner to archive that approved text, bind its version/hash and human evidence, and directly implement/test that scope without per-snippet continuation gates. Include the deployed protocol's **聊天结构文档评审与对照实现** section and the resolved `pluginRoot/skills/guided-coding/SKILL.md` path in creation/recovery prompts. Require stable requirement IDs, an actual document-code-verification table and separate deviation/unverified lists; changing structure/interfaces/key behavior/scope requires affected-area review in chat before updating the approved file or implementation. Resume verifies the approved document and actual code; a missing skill catalog never bypasses the gate.
+
+A planning chat may prepare/review structure and archive explicitly approved design as a planning artifact, but design approval never promotes it into an execution task or authorizes it to implement/test the project. Implementation remains with that request's uniquely authorized execution task, which must preserve and verify the approval evidence; the hub likewise remains coordination-only.
+
+This does not suppress explicitly authorized Bootstrap/Upgrade managed-file transactions, identity/chat actions or minimal memory saves through designated engines/helpers. Those operations do not authorize persisting a project structure draft, bypassing code review, implementing unrelated project code or claiming final user acceptance. Preserve existing project memory and design files; do not seed a generic code-structure document into every project on installation.
 
 ## Native tool preflight
 

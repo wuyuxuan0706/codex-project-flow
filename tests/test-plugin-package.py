@@ -105,6 +105,11 @@ class PluginPackageTests(unittest.TestCase):
         path.unlink()
         self.require_rejected("skill-files" if OPTIONS.engine == "powershell" else "expected Skill files")
 
+    def test_code_structure_template_is_required(self):
+        path = self.package / "skills/guided-coding/references/code-structure-template.md"
+        path.unlink()
+        self.require_rejected("skill-files" if OPTIONS.engine == "powershell" else "expected Skill files")
+
     def test_each_bundled_skill_name_must_match_its_invocation(self):
         for skill in BUNDLED_SKILLS:
             with self.subTest(skill=skill):
