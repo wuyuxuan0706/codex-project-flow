@@ -31,10 +31,23 @@ description: 维护项目计划与状态；在任务启动、重要进展、用�
 - `planning-begin`、`planning-bind`、`planning-resolve`：只供已授权 bootstrap/upgrade 的唯一规划聊天防重复登记；具体步骤见相应插件 Skill。
 - `planning-rebind`：正式中枢替代全部确认后，只更新原规划登记的中枢绑定，保留相同任务/token；原规划为 queued 亦须核对可信原始创建证据。旧绑定警告不阻止业务记忆读取，也不授权创建另一个规划聊天。
 - `planning-continue`：已授权的计划讨论续接中，先把唯一创建意图与所得继任身份保存到状态，再用精确根 token、前任身份和预期代次 CAS 推进同一规划登记；相同交接可幂等重试，不能覆盖其他继任。成功后才允许归档前任，queued 继任仍用 `planning-resolve` 解析。具体参数读 `--help`，工具不授权续接或管理聊天。
+- `resume-read`：只读恢复登记、CAS 哈希及实际部署版本/规则指纹；缺登记不代表已批准，旧版本/指纹证据不代表当前已核对。
+- `resume-register --records-file FILE --expected-resume HASH_OR_missing`：仅供获授权升级任务在文件验证、中枢交接与屏障释放后登记已核实的原规划及暂停未完任务；保留真实 thread/request/generation、范围/检查点和批准引用，不复制正文、不认领歧义身份、不登记验收完成或已被替代前任。同登记幂等合并，不重置其他任务记录，不手改 `.project-flow/resume.json`。
+- `resume-verify --thread-id REAL_UUID --evidence-file FILE --expected-resume HASH`：原聊天真实读取当前规则/记忆/工作区、核对原生身份与屏障/名额冲突、批准链后保存当前证据。`review_required` 仍须先评审，`not_applicable` 不让规划实施；helper 不能认证人类批准或原生 API。详细记录格式读取插件升级 Skill 的 `references/resume-check.md`，以实际 `--help` 为准。
 
 工具拒绝并发旧哈希、危险路径和未恢复事务。内容文件用获授权文件编辑工具准备；无 Python、保存失败、事务待恢复或结果不确定时，不得归档、创建继任或宣称已保存。记录实际路径和保存结果。
 
+## 保存项目身份迁移
+
+仅有同路径旧项目身份消失、当前原生项目绑定明确且获得精确恢复授权时，使用正式修复包的 helper，不手改登记。`project-binding-read --project ROOT` 读取登记及原始字节 CAS；`project-binding-plan --project ROOT --input-file FILE` 只读计划；`project-binding-apply` 使用相同参数提交；`project-binding-resume --project ROOT --migration-id UUID --owner-id UUID` 只恢复同一次事务。参数以实际 `--help` 为准。
+
+输入包含旧/新项目 ID、规范路径、原 hub、恢复请求与执行身份、各登记的预期原始哈希，以及调用者已核验的原生列表、授权、屏障和空快照引用。证据标为 caller-supplied-not-authenticated；工具不能认证人类或原生 API。执行前所有旧聊天必须各自保存暂停归档，旧中枢不活动，完整原生元数据扫描为空（仅原中枢和本执行任务除外）。旧 helper 不认识迁移 journal，不能指望其自动保护未暂停的旧聊天。
+
+固定锁顺序为 transaction → bootstrap；`.project-flow/project-binding.journal.json` 存在时相关新引擎/helper 普通入口拒绝操作。中断后只能按原 migrationId/owner 恢复，遇第三方内容停止。提交记录保存在 `.project-flow/project-binding.json` 和不可变历史中；历史创建键按原项目身份核对，并核对精确迁移记录覆盖的身份，不全局放宽 ID 比较。原 token、线程、代次、范围和批准引用不改；已完成旧升级意图留存原始字节。迁移不创建聊天、不释放屏障，也不代表升级成功或用户验收。
+
 ## 暂停、继续与验收
+
+升级登记和恢复钩子不自动唤醒旧聊天。用户在原聊天发送消息时按协议“升级后的原聊天恢复检查”核对当前版本、身份/范围、工作区及批准链；只提问或看进度不当作开始编程。钩子只读注入短静态指引，不保存全文或标记已核对；宿主未信任/未实际触发时报告自动恢复未就绪。规则指纹、批准或工作区漂移须重新检查，原有身份和批准记录保留。恢复检查与结构批准、实现验证及最终验收分开。
 
 先按 `.agents/WORKFLOW_PROTOCOL.md` 识别用户意图。含糊归档先保存，再问继续或暂停，不直接管理聊天。编程中只说“继续”是在当前聊天延续已批准范围，不替代结构文档批准，不归档、不创建继任；明确要求换聊天继续（或在已说明的归档选择中选择接续）才先保存完整检查点及唯一创建意图，新任务原始提示要求重读两文件且等精确前任归档后才执行；创建身份立即保存，失败不重复创建。只有明确要求暂停并归档时才保存后归档，不创建下一任务；仅暂停讨论则保存并在原聊天等待，不视为归档授权。
 

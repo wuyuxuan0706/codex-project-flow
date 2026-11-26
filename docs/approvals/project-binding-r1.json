@@ -1,0 +1,15 @@
+{
+  "revision": "R1",
+  "bodySha256": "sha256:288255d5168624ab8964a868bf0df8ae056355ce0dbd112ccba16f82e88fc9e7",
+  "document": "docs/approvals/PROJECT_BINDING_R1.md",
+  "normalization": "UTF-8, LF; exact approved assistant message with one final LF",
+  "approvedMessageId": "msg_06861cf2d23b9077016aed846aa25887d0a57aaf498a4dd035",
+  "approvalMessageId": "01a1afcd-c34d-7803-873a-926fc62f9150",
+  "approvalText": "批准",
+  "scope": ["A01", "A02", "A03", "I01", "I02", "I03", "L01", "L02", "L03", "L04"],
+  "sourceRoot": "F:/Workplace/codex_workflow/codex-project-flow",
+  "executionThreadId": "01a1afbd-a911-7742-a3bd-e5b8061c835d",
+  "requestId": "0a0718cd-e788-426c-b92b-eb126b15716a",
+  "crossProjectAuthorization": "授权扩展到该源码并验证修复",
+  "authority": "caller-checked native message references; this record does not authenticate human approval itself"
+}

@@ -1,7 +1,7 @@
 {
   "name": "codex-project-flow",
-  "version": "0.16.0",
-  "description": "Install and safely upgrade a schema-13 Codex workflow using default model settings, a renewed hub on apply, a separate planning chat, and preserved local plan and state memory.",
+  "version": "0.17.0",
+  "description": "Install and safely upgrade a schema-13 Codex workflow with preserved project memory and task identity, a renewed hub, and read-only recovery hooks.",
   "author": {
     "name": "codex-project-flow contributors"
   },
@@ -15,7 +15,7 @@
   "interface": {
     "displayName": "Codex Project Flow",
     "shortDescription": "Bootstrap, upgrade, and reconcile a permanent project workflow.",
-    "longDescription": "Initializes a permanent hub and separate planning chat. Every task reads PROJECT_PLAN and PROJECT_STATE; meaningful progress and user acceptance persist locally. Natural-language archive requests distinguish continuation, pause and ambiguity. Upgrades preserve project memory; chat actions require the native task tools.",
+    "longDescription": "Initializes a permanent hub and a separate planning chat. Upgrades preserve project memory and register unfinished chats without waking them. Trusted recovery hooks remind the original chat to reload current rules, scope and approval evidence before work. File deployment, hook activation and verified recovery are reported separately.",
     "developerName": "codex-project-flow contributors",
     "category": "Productivity",
     "capabilities": [
@@ -26,5 +26,6 @@
       "Use $bootstrap-project-flow in this saved local project to install the workflow and adopt this task as its permanent hub.",
       "Use $upgrade-project-flow from a task inside the target project to apply a task-aware upgrade with current-project isolation and empty-snapshot fail-closed recovery."
     ]
-  }
+  },
+  "hooks": "./hooks/hooks.json"
 }

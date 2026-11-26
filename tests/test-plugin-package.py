@@ -38,7 +38,7 @@ class PluginPackageTests(unittest.TestCase):
         self.package = Path(temporary.name) / "plugin"
         self.package.mkdir()
         for relative in (".agents", ".codex-plugin", "baselines", "docs", "scripts",
-                         "skills", "templates", "third_party", "AGENTS.md",
+                         "skills", "hooks", "templates", "third_party", "AGENTS.md",
                          "README.md", "VERSION", "managed-files.json"):
             source = ROOT / relative
             destination = self.package / relative
@@ -109,6 +109,43 @@ class PluginPackageTests(unittest.TestCase):
         path = self.package / "skills/guided-coding/references/code-structure-template.md"
         path.unlink()
         self.require_rejected("skill-files" if OPTIONS.engine == "powershell" else "expected Skill files")
+
+    def test_resume_reference_is_required(self):
+        path = self.package / "skills/upgrade-project-flow/references/resume-check.md"
+        path.unlink()
+        self.require_rejected("skill-files" if OPTIONS.engine == "powershell" else "expected Skill files")
+
+    def test_recovery_hook_files_are_required(self):
+        for relative in ("hooks/hooks.json", "hooks/resume.py"):
+            with self.subTest(path=relative):
+                path = self.package / relative
+                original = path.read_bytes()
+                path.unlink()
+                try:
+                    self.require_rejected("hook")
+                finally:
+                    path.write_bytes(original)
+
+    def test_recovery_hook_manifest_and_events_are_required(self):
+        path = self.package / ".codex-plugin/plugin.json"
+        original = path.read_bytes()
+        manifest = json.loads(original)
+        manifest["hooks"] = "./missing-hooks.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.require_rejected("hooks")
+        path.write_bytes(original)
+        hooks_path = self.package / "hooks/hooks.json"
+        hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+        del hooks["hooks"]["UserPromptSubmit"]
+        hooks_path.write_text(json.dumps(hooks), encoding="utf-8")
+        self.require_rejected("hook")
+
+    def test_recovery_contract_cannot_enable_automatic_wake(self):
+        path = self.package / ".agents/workflow.json"
+        workflow = json.loads(path.read_text(encoding="utf-8"))
+        workflow["resume"]["automatic_wake"] = True
+        path.write_text(json.dumps(workflow), encoding="utf-8")
+        self.require_rejected("resume" if OPTIONS.engine == "powershell" else "recovery contract")
 
     def test_each_bundled_skill_name_must_match_its_invocation(self):
         for skill in BUNDLED_SKILLS:

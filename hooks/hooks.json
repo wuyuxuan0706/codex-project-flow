@@ -1,0 +1,34 @@
+{
+  "description": "Read-only recovery checks when a managed project chat resumes or receives a message. Review and trust these hooks in Codex before use.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume|compact|fork)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c 'import os,runpy;runpy.run_path(os.path.join(os.environ[\"PLUGIN_ROOT\"],\"hooks\",\"resume.py\"),run_name=\"__main__\")'",
+            "commandWindows": "python -c \"import os,runpy;runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'],'hooks','resume.py'),run_name='__main__')\"",
+            "timeout": 10,
+            "additionalContextLimit": 2400,
+            "statusMessage": "Checking project recovery requirements"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -c 'import os,runpy;runpy.run_path(os.path.join(os.environ[\"PLUGIN_ROOT\"],\"hooks\",\"resume.py\"),run_name=\"__main__\")'",
+            "commandWindows": "python -c \"import os,runpy;runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'],'hooks','resume.py'),run_name='__main__')\"",
+            "timeout": 10,
+            "additionalContextLimit": 2400,
+            "statusMessage": "Checking project recovery requirements"
+          }
+        ]
+      }
+    ]
+  }
+}

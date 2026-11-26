@@ -70,6 +70,9 @@ PY
 
 # The full regression exercises the shared engine directly.
 "$python_cmd" -m unittest -v tests/test-project-memory.py
+"$python_cmd" -m unittest -v tests/test-project-resume.py
+"$python_cmd" -m unittest -v tests/test-project-binding.py
+"$python_cmd" -m unittest -v tests/test-binding-engines.py
 # Portable protocol-state simulation only: native task APIs remain PowerShell/native-environment coverage.
 "$python_cmd" - "$tmp/rotation-intent.json" <<'PY'
 import json,pathlib,sys
@@ -413,7 +416,7 @@ root=pathlib.Path(sys.argv[1])/"baselines"
 print(" ".join(sorted((p.name for p in root.iterdir() if p.is_dir()),key=lambda x:tuple(map(int,x.split("."))))))
 PY
 )
-[ "$versions" = "0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0" ]
+[ "$versions" = "0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0 0.16.0" ]
 for version in $versions; do
   root="$tmp/plan-$version"
   fixture "$version" "plan-$version"
@@ -434,7 +437,7 @@ set -e
 [ "$unsupported_status" -ne 0 ]
 printf '%s\n' "$unsupported_error" | grep -Fq 'No supported migration from 0.8.2'
 
-for patch_version in 0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0; do
+for patch_version in 0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0 0.16.0; do
 patch_upgrade="$tmp/patch-upgrade-$patch_version"
 fixture "$patch_version" "patch-upgrade-$patch_version"
 printf '# Custom plan\n\n## 目标\n\n保留计划。\n\n## 总体进度\n\n0%%\n\n## 任务步骤\n\n- [ ] S01 | 保留\n' > "$patch_upgrade/docs/PROJECT_PLAN.md"
@@ -514,17 +517,39 @@ else:
  import fcntl;fcntl.flock(handle.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
 print("READY",flush=True);time.sleep(300)
 '''
+lock_before=lock.read_bytes() if lock.exists() else b"\0"
+if not lock_before:lock_before=b"\0"
 process=subprocess.Popen([sys.executable,"-c",holder,str(lock)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+def snapshot():
+ # Windows mandatory byte locks prevent reading the held byte; verify its bytes
+ # after release, and its file identity while the foreign writer holds it.
+ return {p.relative_to(root).as_posix():p.read_bytes() for p in root.rglob('*') if p.is_file() and p!=lock}
+def lock_identity():
+ info=lock.stat();return info.st_dev,info.st_ino
+reads=(["plan","--target",str(root)],["validate","--target",str(root)],["install","--target",str(root),"--dry-run"])
 try:
  assert process.stdout.readline().strip()=="READY"
- for command in (["plan","--target",str(root)],["validate","--target",str(root)],["install","--target",str(root),"--dry-run"]):
-  completed=subprocess.run(["sh",str(engine),*command],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);assert completed.returncode==0,(command,completed.stderr)
+ before=snapshot()
+ identity=lock_identity()
+ # R1 A02: reads serialize with active writers; they must not inspect a mixed snapshot.
+ for command in reads:
+  completed=subprocess.run(["sh",str(engine),*command],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+  assert completed.returncode!=0 and "Writer lock is busy" in completed.stderr,(command,completed.returncode,completed.stderr)
+  assert snapshot()==before,(command,"contended read changed project bytes")
+  assert lock_identity()==identity,(command,"contended read replaced the foreign lock")
  for command in (["apply","--target",str(root)],["install","--target",str(root)]):
   blocked=subprocess.run(["sh",str(engine),*command],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
   assert blocked.returncode!=0 and "Writer lock is busy" in blocked.stderr,(command,blocked.returncode,blocked.stderr)
+  assert snapshot()==before,(command,"contended writer changed project bytes")
+  assert lock_identity()==identity,(command,"contended writer replaced the foreign lock")
  assert not (root/".project-flow/transactions").exists()
 finally:
  process.terminate();process.wait(timeout=10)
+for command in reads:
+ completed=subprocess.run(["sh",str(engine),*command],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+ assert completed.returncode==0,(command,completed.stderr)
+ assert snapshot()==before,(command,"uncontended read changed project or existing lock bytes")
+ assert lock.read_bytes()==lock_before,(command,"uncontended read changed existing lock bytes")
 for _ in range(2):
  completed=subprocess.run(["sh",str(engine),"apply","--target",str(root)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True);assert completed.returncode==0,completed.stderr;assert "NOOP already up to date" in completed.stdout
 manifest=json.loads((rollback_root/".project-flow/manifest.json").read_text());transaction=manifest["last_transaction"]

@@ -27,6 +27,8 @@ This does not suppress explicitly authorized Bootstrap/Upgrade managed-file tran
 
 ## Native tool preflight
 
+When creating or recovering a coding/planning task, include the deployed protocol's **分层代码规范与交付检查** section and the resolved `pluginRoot/skills/guided-coding/SKILL.md` path. Its existing reference contains the three-layer CODE-01–10 rules and delivery checklist. Require applicability reasons and explicit rule/file ownership handoff for subagents and submodules; this does not authorize implementation, builds, tests or benchmarks, or create a `client/AGENTS.md` in unrelated projects.
+
 Before declaring project/chat tools unavailable or evaluating a missing project ID, read [references/native-tools.md](references/native-tools.md) and perform its discovery and read-only probe. Workflow short names denote capabilities; resolve the actual advertised names and schemas. This does not relax identity, locking, capacity or barrier checks and does not authorize test mutations.
 
 ## Authoritative contract and helpers
@@ -104,6 +106,8 @@ Installation and validation must pass before canonical title, pin, registry comm
 A missing ID, queued-only title result, failed mutation, explicit project contradiction, or lost fence stops. Never guess an ID, switch modes, or create a replacement.
 
 ## Planning chat
+
+The installed plugin also supplies read-only recovery hooks. Include the deployed protocol's **升级后的原聊天恢复检查** section in new planning/execution recovery instructions. Hooks do not replace the native identity/capacity/barrier gates, grant implementation authority, or wake archived chats. Their current definition/scripts must pass the host's trust review; package presence and isolated tests do not establish real host triggering. Report hook trust/trigger separately from successful file installation. Explicit Bootstrap restoration of planning still follows its scoped authorization below; an Upgrade merely registering old chats does not inherit that wake authority.
 
 The planning chat is separate from the hub and occupies one of `tasks.max_active` slots while active, blocked, waiting, queued, or awaiting user action. Its complete first raw message begins with the exact `planning.key` from the target contract. The rest explicitly instructs it to read both memory files and the deployed protocol's **grilling 主动访谈** section, load and use the bundled `$grilling` Skill from `pluginRoot/skills/grilling/SKILL.md`. Resolve and include that actual file path in the prompt so the planning chat can read it even before its skill catalog refreshes; never require a separately installed skill. If a stale task path or damaged installation prevents reading it, disclose that loading failure and use the protocol's compatibility fallback. In either case, proactively start the first eligible question round. Ask decision-frontier questions with recommendations, wait for answers, then ask the next round; persist settled decisions and unresolved dependencies in state. Require the user's final shared-understanding confirmation before saving the goal and steps. A planning successor resumes unresolved questions from state. It must not require the user to know the final outcome at the start or start implementation on its own.
 

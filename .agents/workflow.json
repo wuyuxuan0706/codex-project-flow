@@ -125,6 +125,27 @@
     "capacity": "reserve_one_slot_before_create_never_exceed_max_active",
     "key": "[codex-project-flow:execution:v3] projectId=<exactProjectId>; hubThreadId=<exactHubThreadId>; requestId=<exactRequestId>; predecessorThreadId=<exactPredecessorThreadId>; generation=<positiveInteger>"
   },
+  "resume": {
+    "registry_path": ".project-flow/resume.json",
+    "registry_schema": 1,
+    "registration_owner": "same_upgrade_task_after_verified_apply_refresh_and_barrier_release",
+    "candidate_identity": "exact_same_project_native_original_request_and_saved_checkpoint",
+    "candidate_states": ["paused_archived", "waiting"],
+    "exclude": ["accepted_completed", "superseded_predecessor", "unresolved_identity"],
+    "helper_commands": ["resume-read", "resume-register", "resume-verify"],
+    "target_version": "actual_deployed_manifest_not_fixed_version",
+    "existing_task": "preserve_thread_request_generation_scope_and_approval_references",
+    "automatic_wake": false,
+    "hooks": ["SessionStart", "UserPromptSubmit"],
+    "session_sources": ["startup", "resume", "compact", "fork"],
+    "hook_effect": "read_only_static_instruction_not_identity_or_approval_verification",
+    "hook_trust": "host_review_current_definition_and_script_no_bypass",
+    "checks": ["identity", "workspace", "barrier", "capacity", "approval"],
+    "approval_states": ["valid", "review_required", "not_applicable"],
+    "completion": "separate_file_deployment_hook_trigger_and_caller_verified_recovery_evidence",
+    "rollback": "restored_contract_stale_version_or_fingerprint_never_verified",
+    "rules": "skills/upgrade-project-flow/references/resume-check.md"
+  },
   "upgrade": {
     "hub_refresh": {
       "authorization": "apply_includes_one_exact_inactive_registered_hub_refresh",

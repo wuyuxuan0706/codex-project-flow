@@ -43,6 +43,7 @@ VALID_RENDERS = {"none", "project_name", "project_name_json"}
 VALID_OWNERSHIP = {"plugin", "mixed", "project"}
 VALID_RESOLUTIONS = {"upstream_wins", "preserve_markdown_sections", "preserve"}
 WRITER_LOCK_HANDLES = []
+WRITER_LOCK_ROOTS = set()
 
 
 class FlowFailure(SystemExit):
@@ -221,7 +222,7 @@ def exact_object(value, expected, label):
 
 
 class Target:
-    def __init__(self, argument):
+    def __init__(self, argument, *, read_only=False):
         reject_control(argument, "Target path")
         lexical = Path(os.path.abspath(argument))
         if not lexical.is_dir():
@@ -229,6 +230,20 @@ class Target:
         if is_reparse(lexical.lstat()):
             fail("Target directory must not be a symbolic link: " + str(lexical))
         self.root = Path(os.path.realpath(lexical))
+        self.require_no_pending_binding()
+        # Each command has already parsed its own exact target. Lock reads as
+        # well as writes without duplicating argument parsing at dispatch.
+        if self.path(CONTROL, allow_control=True).exists():
+            acquire_writer_lock(self, temporary_if_missing=read_only)
+
+    def require_no_pending_binding(self):
+        # lstat/path validation catches dangling links and unsafe marker paths.
+        marker = self.path(CONTROL + "/project-binding.journal.json", allow_control=True)
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return
+        fail("Project binding migration is pending; use the exact project-binding-resume request before ordinary engine operations.", 5)
 
     def path(self, relative, allow_control=False):
         rel = safe_relative(relative, "target path", allow_control=allow_control)
@@ -289,7 +304,53 @@ class Target:
         self.atomic_bytes(path, text.encode("utf-8"))
 
 
-def acquire_writer_lock(target):
+def _open_transaction_handle(lock_path, temporary_if_missing):
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if temporary_if_missing and os.name == "nt":
+        import ctypes
+        import msvcrt
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        create.restype = ctypes.c_void_p
+        # CREATE_NEW, exclusive sharing, and DELETE_ON_CLOSE keep deletion
+        # bound to this owner handle; there is no unlock/reopen/delete gap.
+        raw = create(str(lock_path), 0xC0010000, 0, None, 1, 0x04200080, None)
+        if raw not in (None, ctypes.c_void_p(-1).value):
+            try:
+                descriptor = msvcrt.open_osfhandle(raw, flags)
+            except BaseException:
+                close = kernel.CloseHandle
+                close.argtypes = [ctypes.c_void_p]
+                close(raw)
+                raise
+            return os.fdopen(descriptor, "r+b", buffering=0), True
+        error = ctypes.get_last_error()
+        if error not in (80, 183):
+            raise OSError(error, "Cannot exclusively create temporary transaction lock")
+        return os.fdopen(os.open(lock_path, flags), "r+b", buffering=0), False
+    if temporary_if_missing:
+        try:
+            descriptor = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            return os.fdopen(descriptor, "r+b", buffering=0), True
+        except FileExistsError:
+            # A concurrent owner won creation; never mark their file temporary.
+            return os.fdopen(os.open(lock_path, flags), "r+b", buffering=0), False
+    return os.fdopen(os.open(lock_path, flags | os.O_CREAT, 0o600), "r+b", buffering=0), False
+
+
+def _same_lock_inode(handle, lock_path):
+    opened = os.fstat(handle.fileno())
+    current = lock_path.lstat()
+    return (stat.S_ISREG(opened.st_mode) and stat.S_ISREG(current.st_mode)
+            and not is_reparse(current) and opened.st_dev == current.st_dev
+            and opened.st_ino == current.st_ino)
+
+
+def acquire_writer_lock(target, temporary_if_missing=False):
+    target.require_no_pending_binding()
+    if str(target.root) in WRITER_LOCK_ROOTS:
+        return target.path(CONTROL + "/transaction.lock", allow_control=True)
     lock_path = target.path(CONTROL + "/transaction.lock", allow_control=True)
     target.ensure_directory(lock_path.parent)
     try:
@@ -298,17 +359,18 @@ def acquire_writer_lock(target):
         item = None
     if item is not None and (is_reparse(item) or not stat.S_ISREG(item.st_mode)):
         fail("Writer lock path is not a safe regular file", 5)
-    flags = os.O_RDWR | os.O_CREAT
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
     try:
-        descriptor = os.open(lock_path, flags, 0o600)
-        handle = os.fdopen(descriptor, "r+b", buffering=0)
+        handle, temporary = _open_transaction_handle(lock_path, temporary_if_missing)
     except OSError as exc:
         fail("Writer lock is busy or unavailable: " + str(exc), 5)
+    # Register cleanup before any operation that can fail (including a newly
+    # discovered marker); this owner must remove its temporary lock on failure.
+    entry = {"handle": handle, "path": lock_path, "temporary": temporary, "locked": False}
+    WRITER_LOCK_HANDLES.append(entry)
     try:
+        target.require_no_pending_binding()
+        if not _same_lock_inode(handle, lock_path):
+            fail("Writer lock path changed while opening the transaction lock", 5)
         if os.fstat(handle.fileno()).st_size == 0:
             handle.write(b"\0")
             handle.flush()
@@ -320,11 +382,35 @@ def acquire_writer_lock(target):
         else:
             import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        entry["locked"] = True
+        if not _same_lock_inode(handle, lock_path):
+            fail("Writer lock path changed while acquiring the transaction lock", 5)
     except OSError as exc:
-        handle.close()
-        fail("Writer lock is busy: " + str(exc), 5)
-    WRITER_LOCK_HANDLES.append(handle)
+        fail("Writer lock is busy or changed: " + str(exc), 5)
+    WRITER_LOCK_ROOTS.add(str(target.root))
+    target.require_no_pending_binding()
     return lock_path
+
+
+def release_writer_locks():
+    problem = None
+    for entry in reversed(WRITER_LOCK_HANDLES):
+        handle, lock_path = entry["handle"], entry["path"]
+        try:
+            if entry["temporary"] and entry["locked"] and os.name != "nt":
+                # The read has ended. Unlink while still holding its inode lock;
+                # late acquirers must reject a detached inode after locking.
+                if not _same_lock_inode(handle, lock_path):
+                    raise OSError("temporary transaction lock path changed; refusing deletion")
+                lock_path.unlink()
+        except OSError as exc:
+            problem = str(exc)
+        finally:
+            handle.close()  # Native Windows temporary owner deletes on close.
+    WRITER_LOCK_HANDLES.clear()
+    WRITER_LOCK_ROOTS.clear()
+    if problem:
+        fail("Cannot safely clean up temporary transaction lock: " + problem, 5)
 
 
 def bootstrap_lock_path(target):
@@ -443,7 +529,7 @@ def bootstrap_inspect_command(argv):
     parser.add_argument("--target", default=".")
     parser.add_argument("--project-id", required=True)
     args = parser.parse_args(argv)
-    target = Target(args.target); _, handle = open_existing_bootstrap_lock(target)
+    target = Target(args.target, read_only=True); _, handle = open_existing_bootstrap_lock(target)
     try:
         record = read_bootstrap_lock(handle, target, args.project_id)
         stale_at = bootstrap_stale_at(record)
@@ -471,7 +557,7 @@ def bootstrap_parser(description, owner=True, expected=False):
 def bootstrap_acquire_command(argv):
     args = bootstrap_parser("Atomically create the project-local bootstrap lock.").parse_args(argv)
     if not 1 <= args.lease_seconds <= 3600: raise SystemExit("--lease-seconds must be between 1 and 3600")
-    target = Target(args.target); path = bootstrap_lock_path(target); target.ensure_directory(path.parent)
+    target = Target(args.target); acquire_writer_lock(target); path = bootstrap_lock_path(target); target.ensure_directory(path.parent)
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         handle = os.fdopen(os.open(path, flags, 0o600), "w+b", buffering=0)
@@ -563,7 +649,7 @@ def hub_result(snapshot, switched=False, already_committed=False):
 
 def hub_read_command(argv):
     parser = argparse.ArgumentParser(description="Read and verify project hub registry."); parser.add_argument("--target", default="."); parser.add_argument("--project-id", required=True); args = parser.parse_args(argv)
-    print(json.dumps(hub_result(hub_snapshot(Target(args.target), args.project_id)), ensure_ascii=False, separators=(",", ":")))
+    print(json.dumps(hub_result(hub_snapshot(Target(args.target, read_only=True), args.project_id)), ensure_ascii=False, separators=(",", ":")))
 
 
 def hub_write_command(argv):
@@ -605,7 +691,7 @@ def hub_replacement_prepare_command(argv):
     target = Target(args.target); old = identifier(args.expected_hub_thread_id, "ExpectedHubThreadId"); new = identifier(args.new_hub_thread_id, "NewHubThreadId")
     if old == new: fail("Replacement hub must differ from the registered old hub", 1)
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.expected_registry_token): fail("ExpectedRegistryToken must be a lowercase raw SHA-256 token", 1)
-    title = identity_value(args.hub_title, "HubTitle"); path = bootstrap_lock_path(target); target.ensure_directory(path.parent)
+    title = identity_value(args.hub_title, "HubTitle"); acquire_writer_lock(target); path = bootstrap_lock_path(target); target.ensure_directory(path.parent)
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try: handle = os.fdopen(os.open(path, flags, 0o600), "w+b", buffering=0)
     except FileExistsError: fail("Bootstrap lock already exists; hub replacement never bypasses lock ownership", 1)
@@ -760,7 +846,7 @@ def probe_command(argv):
     parser.add_argument("target_positional", nargs="?")
     parser.add_argument("--target")
     args = parser.parse_args(argv)
-    target = Target(args.target or args.target_positional or ".")
+    target = Target(args.target or args.target_positional or ".", read_only=True)
     manifest_path = target.path(MANIFEST_REL, allow_control=True)
     if not manifest_path.exists():
         print('{"managed":false}')
@@ -853,8 +939,11 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
 
     workflow_path = target.path(".agents/workflow.json")
     workflow = load_json(workflow_path, ".agents/workflow.json")
-    if set(workflow) != {"schema_version", "project", "paths", "tasks", "requests", "execution", "documents", "project_memory", "planning", "bootstrap", "rotation", "upgrade"}:
+    if set(workflow) != {"schema_version", "project", "paths", "tasks", "requests", "execution", "documents", "project_memory", "planning", "bootstrap", "rotation", "resume", "upgrade"}:
         fail("workflow fields are invalid", 1)
+    resume_expected = {'registry_path': '.project-flow/resume.json', 'registry_schema': 1, 'registration_owner': 'same_upgrade_task_after_verified_apply_refresh_and_barrier_release', 'candidate_identity': 'exact_same_project_native_original_request_and_saved_checkpoint', 'candidate_states': ['paused_archived', 'waiting'], 'exclude': ['accepted_completed', 'superseded_predecessor', 'unresolved_identity'], 'helper_commands': ['resume-read', 'resume-register', 'resume-verify'], 'target_version': 'actual_deployed_manifest_not_fixed_version', 'existing_task': 'preserve_thread_request_generation_scope_and_approval_references', 'automatic_wake': False, 'hooks': ['SessionStart', 'UserPromptSubmit'], 'session_sources': ['startup', 'resume', 'compact', 'fork'], 'hook_effect': 'read_only_static_instruction_not_identity_or_approval_verification', 'hook_trust': 'host_review_current_definition_and_script_no_bypass', 'checks': ['identity', 'workspace', 'barrier', 'capacity', 'approval'], 'approval_states': ['valid', 'review_required', 'not_applicable'], 'completion': 'separate_file_deployment_hook_trigger_and_caller_verified_recovery_evidence', 'rollback': 'restored_contract_stale_version_or_fingerprint_never_verified', 'rules': 'skills/upgrade-project-flow/references/resume-check.md'}
+    if workflow.get("resume") != resume_expected:
+        fail("workflow recovery contract is invalid", 1)
     project = workflow.get("project")
     if not isinstance(project, dict) or set(project) != {"name"}:
         fail("project fields are invalid", 1)
@@ -1057,12 +1146,33 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
             "upgrade-project-flow/references/coordination.md",
             "upgrade-project-flow/references/file-transaction.md",
             "upgrade-project-flow/references/hub-refresh.md",
+            "upgrade-project-flow/references/resume-check.md",
         ])
         actual_skills = sorted(path.relative_to(PLUGIN_ROOT / "skills").as_posix() for path in (PLUGIN_ROOT / "skills").rglob("*") if path.is_file())
         if actual_skills != expected_skills:
-            fail("Plugin must contain exactly the seventeen expected Skill files (including the code-structure template and native-tools reference)", 1)
+            fail("Plugin must contain exactly the eighteen expected Skill files (including the code-structure template and native-tools reference)", 1)
         if plugin.get("skills") != "./skills/":
             fail("Plugin skills must expose ./skills/", 1)
+        if plugin.get("hooks") != "./hooks/hooks.json":
+            fail("Plugin hooks must expose ./hooks/hooks.json", 1)
+        hook_config = load_json(plugin_input("hooks/hooks.json", "plugin hooks"), "plugin hooks")
+        events = hook_config.get("hooks", {})
+        if set(events) != {"SessionStart", "UserPromptSubmit"}:
+            fail("Plugin hooks must expose SessionStart and UserPromptSubmit only", 1)
+        for event, groups in events.items():
+            if not isinstance(groups, list) or len(groups) != 1:
+                fail("Plugin hook groups are invalid: " + event, 1)
+            handlers = groups[0].get("hooks", [])
+            if len(handlers) != 1 or handlers[0].get("type") != "command":
+                fail("Plugin hook command is invalid: " + event, 1)
+            handler = handlers[0]
+            for field in ("command", "commandWindows"):
+                command = handler.get(field, "")
+                if not isinstance(command, str) or "PLUGIN_ROOT" not in command or "resume.py" not in command:
+                    fail("Plugin hook launch must use PLUGIN_ROOT: " + event, 1)
+            if handler.get("async", False):
+                fail("Plugin recovery hooks must run synchronously", 1)
+        plugin_input("hooks/resume.py", "plugin recovery hook")
         for skill_name in ("grilling", "grill-me", "drawio-review", "guided-coding"):
             skill = read_text(plugin_input("skills/" + skill_name + "/SKILL.md", "bundled Skill"))
             frontmatter = re.match(r"\A---\n(.*?)\n---(?:\n|\Z)", skill, re.DOTALL)
@@ -1137,7 +1247,7 @@ def install_command(argv):
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    target = Target(args.target or args.target_positional or ".")
+    target = Target(args.target or args.target_positional or ".", read_only=args.dry_run)
     if not args.dry_run:
         acquire_writer_lock(target)
     project_name = args.project_name if args.project_name is not None else args.project_name_positional
@@ -1291,7 +1401,7 @@ def merge_sections(live, upstream, names, relative):
 class Upgrade:
     def __init__(self, args):
         self.args = args
-        self.target = Target(args.target or args.target_positional or ".")
+        self.target = Target(args.target or args.target_positional or ".", read_only=not (args.apply or args.rollback))
         if args.apply or args.rollback:
             acquire_writer_lock(self.target)
         self.version, self.entries, _ = current_contract()
@@ -1726,7 +1836,7 @@ def validate_command(argv):
     parser.add_argument("--allow-placeholders", action="store_true")
     parser.add_argument("--runtime", action="store_true", help="Validate only the installed contract and its declared paths")
     args = parser.parse_args(argv)
-    validate_installation(Target(args.target or args.target_positional or "."), args.allow_placeholders, runtime=args.runtime)
+    validate_installation(Target(args.target or args.target_positional or ".", read_only=True), args.allow_placeholders, runtime=args.runtime)
 
 
 try:
@@ -1773,4 +1883,6 @@ except KeyboardInterrupt:
     fail("Interrupted", 130)
 except Exception as exc:
     fail("Unhandled engine failure: " + error_detail(exc), 1)
+finally:
+    release_writer_locks()
 PY

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import datetime as _datetime
 import hashlib
@@ -20,6 +21,13 @@ import uuid
 CONTROL = ".project-flow"
 LOCK_REL = ".project-flow/transaction.lock"
 JOURNAL_REL = ".project-flow/project-memory.journal.json"
+BINDING_JOURNAL = ".project-flow/project-binding.journal.json"
+BINDING_INDEX = ".project-flow/project-binding.json"
+BINDING_FILES = {
+    "hub": ".project-flow/hub.json", "planning": ".project-flow/planning.json",
+    "resume": ".project-flow/resume.json", "upgradeHub": ".project-flow/upgrade-hub.json",
+    "binding": BINDING_INDEX,
+}
 HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 STEP_RE = re.compile(r"- \[([ x])\] (S[0-9]{2,}) \| (\S(?:.*\S)?)\Z")
 PROGRESS_RE = re.compile(r"- 已验收：[0-9]+ / [0-9]+ 个步骤。\Z")
@@ -294,7 +302,7 @@ class Project:
 
 
 @contextlib.contextmanager
-def _locked(project: Project):
+def _locked(project: Project, *, binding_recovery: bool = False):
     _ensure_directory(project.lock_path.parent, project.root)
     try:
         info = project.lock_path.lstat()
@@ -328,6 +336,22 @@ def _locked(project: Project):
         except OSError as exc:
             _fail(f"Transaction lock is busy: {exc}")
         try:
+            opened = os.fstat(handle.fileno())
+            try:
+                current = project.lock_path.lstat()
+            except OSError as exc:
+                _fail(f"Transaction lock no longer names the locked file: {exc}")
+            if (
+                _is_reparse(current)
+                or not stat.S_ISREG(current.st_mode)
+                or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+            ):
+                _fail("Transaction lock changed after open; refusing a detached lock inode")
+            if not binding_recovery:
+                _binding_gate(project)
+                registry, _ = _binding_registry(project)
+                if registry is not None and _current_hub(project)["projectId"] != registry["projectId"]:
+                    _fail("Current hub project identity disagrees with committed binding history")
             yield
         finally:
             handle.seek(0)
@@ -489,7 +513,7 @@ def _record_acceptance(text: str, step_id: str, acceptance: str) -> tuple[str, b
 
 
 def _assert_hash(value: str, label: str) -> None:
-    if not HASH_RE.fullmatch(value):
+    if not isinstance(value, str) or not HASH_RE.fullmatch(value):
         _fail(f"{label} must be a lowercase sha256:<64 hex> value")
 
 
@@ -583,7 +607,7 @@ def _validate_journal(project: Project, value: dict) -> list[dict]:
     try:
         if str(uuid.UUID(str(token))) != token:
             raise ValueError
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError):
         _fail("Project memory journal transactionId is invalid")
     if value.get("projectPath") != str(project.root):
         _fail("Project memory journal belongs to a different project path")
@@ -763,7 +787,7 @@ def _validate_planning(project: Project, value: dict) -> dict:
             f"requestId={value['creationToken']}; predecessorThreadId={predecessor}; "
             f"generation={expected_generation}"
         )
-        if rotation_request != expected_rotation_request:
+        if rotation_request != expected_rotation_request and not _binding_historical_rotation(project, value, continuation):
             _fail("stored planning continuation rotationRequest is invalid")
         rotation_token = _canonical_uuid(
             continuation.get("rotationToken"), "planning continuation rotationToken"
@@ -1397,6 +1421,790 @@ def accept_step(
         }
 
 
+RESUME_REL = ".project-flow/resume.json"
+RESUME_RULE_PATHS = (
+    "AGENTS.md", ".agents/workflow.json", ".agents/WORKFLOW_PROTOCOL.md",
+    ".agents/skills/project-workflow-manager/SKILL.md",
+    ".agents/skills/project-workflow-manager/scripts/project-memory.py",
+)
+RESUME_RECORD_FIELDS = {
+    "threadId", "role", "requestId", "generation", "scopeRef", "checkpointRef",
+    "approvalRefs", "state",
+}
+RESUME_STORED_FIELDS = RESUME_RECORD_FIELDS | {
+    "targetVersion", "rulesFingerprint", "upgradeRequestId", "restoreState", "evidence", "history",
+}
+RESUME_CHECKS = {"identity", "workspace", "barrier", "capacity", "approval"}
+RESUME_HISTORY_FIELDS = {"targetVersion", "rulesFingerprint", "upgradeRequestId", "restoreState", "evidence", "checkpointRef", "state"}
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")
+
+
+def _resume_reference(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+        _fail(f"{label} must be a non-empty reference of at most 512 characters")
+    if any(unicodedata.category(c).startswith("C") for c in value):
+        _fail(f"{label} must not contain control characters or document text")
+    return value
+
+
+def _resume_references(value: object, label: str, *, required: bool = False) -> list:
+    if not isinstance(value, list) or len(value) > 32 or (required and not value):
+        _fail(f"{label} must be a bounded list of evidence references")
+    for item in value:
+        _resume_reference(item, label)
+    if len(set(value)) != len(value):
+        _fail(f"{label} contains duplicate references")
+    return value
+
+
+def _resume_json(path: Path, label: str) -> dict:
+    raw = _read_bytes(path, label)
+    if len(raw) > 512 * 1024:
+        _fail(f"{label} exceeds the metadata size limit")
+    try:
+        value = json.loads(_decode(raw, label))
+    except json.JSONDecodeError as exc:
+        _fail(f"{label} is invalid JSON: {exc}")
+    if not isinstance(value, dict):
+        _fail(f"{label} must be an object")
+    return value
+
+
+def _resume_rules(project: Project) -> dict:
+    manifest = _load_object(project._path(PurePosixPath(".project-flow/manifest.json")), "installed manifest")
+    version = manifest.get("workflow_version")
+    if manifest.get("schema_version") != 1 or not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        _fail("installed manifest has no valid workflow_version")
+    hashes = {}
+    for relative in RESUME_RULE_PATHS:
+        path = project._path(PurePosixPath(relative))
+        hashes[relative] = _sha(_read_bytes(path, "current recovery rule"))
+    fingerprint = _sha(_json_line({"version": version, "rules": hashes}).encode("utf-8"))
+    return {"targetVersion": version, "rulesFingerprint": fingerprint}
+
+
+def _resume_validate_record(value: object, *, stored: bool = False) -> dict:
+    fields = RESUME_STORED_FIELDS if stored else RESUME_RECORD_FIELDS
+    if not isinstance(value, dict) or set(value) != fields:
+        _fail("recovery record has an unknown schema")
+    _canonical_uuid(value["threadId"], "recovery threadId")
+    _canonical_uuid(value["requestId"], "recovery requestId")
+    if not isinstance(value["role"], str) or value["role"] not in {"planning", "execution"}:
+        _fail("recovery role must be planning or execution")
+    if type(value["generation"]) is not int or value["generation"] < 1:
+        _fail("recovery generation must be a positive integer")
+    if not isinstance(value["state"], str) or value["state"] not in {"paused_archived", "waiting"}:
+        _fail("only unfinished paused or waiting tasks may be registered for recovery")
+    for field in ("scopeRef", "checkpointRef"):
+        _resume_reference(value[field], "recovery " + field)
+    _resume_references(value["approvalRefs"], "recovery approvalRefs")
+    if stored:
+        if not isinstance(value["targetVersion"], str) or not VERSION_RE.fullmatch(value["targetVersion"]):
+            _fail("recovery targetVersion is invalid")
+        _assert_hash(value["rulesFingerprint"], "recovery rulesFingerprint")
+        _canonical_uuid(value["upgradeRequestId"], "recovery upgradeRequestId")
+        if value["restoreState"] not in {"pending", "verified", "review_required"}:
+            _fail("recovery restoreState is invalid")
+        if not isinstance(value["history"], list) or len(value["history"]) > 100:
+            _fail("recovery history must be a bounded list")
+        for historical in value["history"]:
+            if not isinstance(historical, dict) or set(historical) != RESUME_HISTORY_FIELDS:
+                _fail("recovery history has an unknown schema")
+            if not isinstance(historical["targetVersion"], str) or not VERSION_RE.fullmatch(historical["targetVersion"]):
+                _fail("recovery history version is invalid")
+            _assert_hash(historical["rulesFingerprint"], "recovery history fingerprint")
+            _canonical_uuid(historical["upgradeRequestId"], "recovery history upgrade request")
+            if historical["restoreState"] not in {"pending", "verified", "review_required"}:
+                _fail("recovery history state is invalid")
+            if historical["state"] not in {"paused_archived", "waiting"}:
+                _fail("recovery history task state is invalid")
+            _resume_reference(historical["checkpointRef"], "historical recovery checkpoint")
+            _resume_validate_evidence(historical["evidence"], historical["restoreState"])
+        _resume_validate_evidence(value["evidence"], value["restoreState"])
+    return value
+
+
+def _resume_validate_evidence(value: object, state: str) -> None:
+    if state == "pending":
+        if value is not None:
+            _fail("pending recovery must not contain verification evidence")
+        return
+    if not isinstance(value, dict) or set(value) != {"targetVersion", "rulesFingerprint", "checks", "approvalState", "approvalRefs", "evidenceRefs", "recordedAt", "authority"}:
+        _fail("recovery evidence has an unknown schema")
+    if not isinstance(value["targetVersion"], str) or not VERSION_RE.fullmatch(value["targetVersion"]):
+        _fail("recovery evidence target version is invalid")
+    _assert_hash(value["rulesFingerprint"], "recovery evidence fingerprint")
+    if not isinstance(value["checks"], dict) or set(value["checks"]) != RESUME_CHECKS or not all(v is True for v in value["checks"].values()):
+        _fail("all recovery checks need explicit caller attestations")
+    if not isinstance(value["approvalState"], str) or value["approvalState"] not in {"valid", "review_required", "not_applicable"}:
+        _fail("recovery approvalState is invalid")
+    if (state == "review_required") != (value["approvalState"] == "review_required"):
+        _fail("recovery evidence does not match its review state")
+    _resume_references(value["evidenceRefs"], "recovery evidenceRefs", required=True)
+    _resume_references(value["approvalRefs"], "recovery new approvalRefs")
+    if value["authority"] != "caller-supplied-not-authenticated":
+        _fail("recovery helper cannot authenticate native or human evidence")
+    _resume_reference(value["recordedAt"], "recovery evidence timestamp")
+
+
+def _resume_current(project: Project) -> tuple[dict | None, str]:
+    path = project._path(PurePosixPath(RESUME_REL))
+    raw = _read_bytes(path, "recovery registry", missing_ok=True)
+    if raw is None:
+        return None, "missing"
+    if len(raw) > 512 * 1024:
+        _fail("recovery registry exceeds the metadata size limit")
+    value = _resume_json(path, "recovery registry")
+    if set(value) != {"schemaVersion", "projectId", "projectPath", "records", "createdAt", "updatedAt"} or value.get("schemaVersion") != 1:
+        _fail("recovery registry has an unknown schema")
+    hub = _current_hub(project)
+    if value["projectId"] != hub["projectId"] or value["projectPath"] != str(project.root):
+        _fail("recovery registry does not match the exact saved project")
+    if not isinstance(value["records"], list) or len(value["records"]) > 100:
+        _fail("recovery registry records must be a bounded list")
+    seen = set()
+    requests = set()
+    for record in value["records"]:
+        _resume_validate_record(record, stored=True)
+        if record["threadId"] in seen:
+            _fail("recovery registry has duplicate task identities")
+        seen.add(record["threadId"])
+        key = (record["role"], record["requestId"], record["generation"])
+        if key in requests:
+            _fail("recovery registry has multiple tasks for the same request generation")
+        requests.add(key)
+    return value, _sha(raw)
+
+
+def _resume_expected(actual: str, expected: str) -> None:
+    if expected != "missing":
+        _assert_hash(expected, "--expected-resume")
+    if actual != expected:
+        _fail("Recovery registry changed; reread and merge before saving")
+
+
+def resume_read(project: Project) -> dict:
+    with _locked(project):
+        _require_no_journal(project)
+        value, digest = _resume_current(project)
+        rules = _resume_rules(project)
+        effective = {}
+        for record in (value or {}).get("records", []):
+            same_rules = all(record[field] == rules[field] for field in rules)
+            effective[record["threadId"]] = record["restoreState"] if same_rules else "stale"
+        return {"registry": value, "sha256": digest, "effectiveStates": effective, **rules}
+
+
+def resume_register(project: Project, records_file: str, expected: str) -> dict:
+    supplied = _resume_json(Path(os.path.abspath(records_file)), "recovery registration input")
+    if set(supplied) != {"schemaVersion", "projectId", "projectPath", "upgradeRequestId", "records"} or supplied["schemaVersion"] != 1:
+        _fail("recovery registration input has an unknown schema")
+    _opaque_identifier(supplied["projectId"], "recovery projectId")
+    _canonical_uuid(supplied["upgradeRequestId"], "recovery upgradeRequestId")
+    if supplied["projectPath"] != str(project.root):
+        _fail("recovery registration belongs to another project path")
+    if not isinstance(supplied["records"], list) or len(supplied["records"]) > 100:
+        _fail("recovery registration records must be a bounded list")
+    incoming = {}
+    for record in supplied["records"]:
+        _resume_validate_record(record)
+        if record["threadId"] in incoming:
+            _fail("recovery input contains duplicate task identities")
+        incoming[record["threadId"]] = record
+    with _locked(project):
+        _require_no_journal(project)
+        hub = _current_hub(project)
+        if hub["projectId"] != supplied["projectId"]:
+            _fail("recovery registration does not match native project binding")
+        if hub["threadId"] in incoming:
+            _fail("permanent hub is not a recoverable execution task")
+        current, digest = _resume_current(project)
+        _resume_expected(digest, expected)
+        rules = _resume_rules(project)
+        records = {item["threadId"]: dict(item) for item in (current or {}).get("records", [])}
+        changed = False
+        for identifier, record in incoming.items():
+            previous = records.get(identifier)
+            if previous is not None:
+                for field in ("role", "requestId", "generation", "scopeRef", "approvalRefs"):
+                    if previous[field] != record[field]:
+                        _fail("Recovery registration cannot change original identity, scope, generation or approval references")
+                if all(previous[field] == record[field] for field in RESUME_RECORD_FIELDS) and all(previous[field] == rules[field] for field in rules) and previous["upgradeRequestId"] == supplied["upgradeRequestId"]:
+                    continue
+                history = list(previous["history"])
+                history.append({field: previous[field] for field in RESUME_HISTORY_FIELDS})
+            else:
+                history = []
+            if len(history) > 100:
+                _fail("Recovery history limit reached; preserve history and resolve explicitly")
+            records[identifier] = dict(record, **rules, upgradeRequestId=supplied["upgradeRequestId"], restoreState="pending", evidence=None, history=history)
+            changed = True
+        if len(records) > 100:
+            _fail("Recovery registry task limit reached")
+        request_bindings = [(item["role"], item["requestId"], item["generation"]) for item in records.values()]
+        if len(set(request_bindings)) != len(request_bindings):
+            _fail("Recovery registration cannot bind multiple tasks to the same request generation")
+        if not changed and current is not None:
+            return {"registered": True, "changed": False, "sha256": digest, "records": len(records), **rules}
+        now = _utc_now()
+        value = {"schemaVersion": 1, "projectId": supplied["projectId"], "projectPath": str(project.root), "records": list(records.values()), "createdAt": (current or {}).get("createdAt", now), "updatedAt": now}
+        raw = (_json_line(value) + "\n").encode("utf-8")
+        if len(raw) > 512 * 1024:
+            _fail("recovery registry exceeds the metadata size limit")
+        if _resume_rules(project) != rules:
+            _fail("Recovery rules changed during registration; reread and retry")
+        _resume_expected(_resume_current(project)[1], digest)
+        _atomic_write(project._path(PurePosixPath(RESUME_REL)), raw, project.root)
+        return {"registered": True, "changed": True, "sha256": _sha(raw), "records": len(records), **rules}
+
+
+def resume_verify(project: Project, thread_id: str, evidence_file: str, expected: str) -> dict:
+    _canonical_uuid(thread_id, "--thread-id")
+    evidence = _resume_json(Path(os.path.abspath(evidence_file)), "recovery verification input")
+    required = {"targetVersion", "rulesFingerprint", "checks", "approvalState", "evidenceRefs"}
+    if set(evidence) not in (required, required | {"approvalRefs"}):
+        _fail("recovery verification input has an unknown schema")
+    evidence.setdefault("approvalRefs", [])
+    evidence = dict(evidence, recordedAt=_utc_now(), authority="caller-supplied-not-authenticated")
+    state = "review_required" if evidence["approvalState"] == "review_required" else "verified"
+    _resume_validate_evidence(evidence, state)
+    with _locked(project):
+        _require_no_journal(project)
+        value, digest = _resume_current(project)
+        _resume_expected(digest, expected)
+        if value is None:
+            _fail("No recovery registry exists; verify exact identity before registration")
+        record = next((item for item in value["records"] if item["threadId"] == thread_id), None)
+        if record is None:
+            _fail("Exact task is not registered for recovery")
+        rules = _resume_rules(project)
+        if evidence["targetVersion"] != rules["targetVersion"] or record["targetVersion"] != rules["targetVersion"]:
+            _fail("Recovery target version changed; register the current upgrade and repeat recovery checks")
+        if evidence["rulesFingerprint"] != rules["rulesFingerprint"]:
+            _fail("Recovery rules changed; repeat checks using the current rules fingerprint")
+        if evidence["approvalState"] == "valid" and not (record["approvalRefs"] or evidence["approvalRefs"]):
+            _fail("Valid approval requires preserved human-approval evidence references")
+        if record["role"] == "execution" and evidence["approvalState"] == "not_applicable":
+            _fail("Execution recovery needs approval verification or review_required")
+        if record["restoreState"] == state and record["evidence"] is not None:
+            previous = {key: val for key, val in record["evidence"].items() if key != "recordedAt"}
+            fresh = {key: val for key, val in evidence.items() if key != "recordedAt"}
+            if previous == fresh:
+                return {"checksRecorded": True, "verified": state == "verified", "requiresReview": state == "review_required", "changed": False, "restoreState": state, "sha256": digest, "authority": evidence["authority"]}
+        if record["evidence"] is not None or record["rulesFingerprint"] != rules["rulesFingerprint"]:
+            if len(record["history"]) >= 100:
+                _fail("Recovery history limit reached; preserve evidence and resolve explicitly")
+            record["history"].append({field: record[field] for field in RESUME_HISTORY_FIELDS})
+        record["rulesFingerprint"] = rules["rulesFingerprint"]
+        record["restoreState"] = state
+        record["evidence"] = evidence
+        value["updatedAt"] = _utc_now()
+        raw = (_json_line(value) + "\n").encode("utf-8")
+        if len(raw) > 512 * 1024:
+            _fail("recovery registry exceeds the metadata size limit")
+        if _resume_rules(project) != rules:
+            _fail("Recovery rules changed during verification; reread and repeat checks")
+        _resume_expected(_resume_current(project)[1], digest)
+        _atomic_write(project._path(PurePosixPath(RESUME_REL)), raw, project.root)
+        return {"checksRecorded": True, "verified": state == "verified", "requiresReview": state == "review_required", "changed": True, "restoreState": state, "sha256": _sha(raw), "authority": evidence["authority"]}
+
+
+def _binding_path(project: Project, relative: str) -> Path:
+    return project._path(_safe_relative(relative, "project binding path"))
+
+
+def _binding_gate(project: Project) -> None:
+    # lexists also closes the gate for broken links and malformed journals.
+    if os.path.lexists(project.root / BINDING_JOURNAL):
+        _fail("Project binding migration is pending; use project-binding-read/resume")
+
+
+def _binding_bytes(project: Project, relative: str) -> bytes | None:
+    return _read_bytes(_binding_path(project, relative), relative, missing_ok=True)
+
+
+def _binding_hash(raw: bytes | None) -> str:
+    return "missing" if raw is None else _sha(raw)
+
+
+def _binding_json(raw: bytes, label: str) -> dict:
+    try:
+        value = json.loads(_decode(raw, label))
+    except (ValueError, TypeError) as exc:
+        _fail(f"Invalid {label}: {exc}")
+    if not isinstance(value, dict):
+        _fail(f"{label} must be an object")
+    return value
+
+
+def _binding_blob(raw: bytes | None) -> str | None:
+    return None if raw is None else base64.b64encode(raw).decode("ascii")
+
+
+def _binding_unblob(value: object) -> bytes | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        _fail("Invalid binding snapshot")
+    try:
+        return base64.b64decode(value, validate=True)
+    except (ValueError, TypeError) as exc:
+        _fail(f"Invalid binding snapshot: {exc}")
+
+
+def _binding_history_path(migration_id: str) -> str:
+    return f".project-flow/project-binding-history/{migration_id}.json"
+
+
+def _binding_registry(project: Project) -> tuple[dict | None, list[dict]]:
+    raw = _binding_bytes(project, BINDING_INDEX)
+    if raw is None:
+        return None, []
+    value = _binding_json(raw, "binding registry")
+    if set(value) != {"schemaVersion", "projectPath", "projectId", "records"} or value["schemaVersion"] != 1:
+        _fail("Unknown project binding registry schema")
+    if value["projectPath"] != str(project.root) or not isinstance(value["records"], list) or not 0 < len(value["records"]) <= 100:
+        _fail("Invalid project binding registry path or chain")
+    _opaque_identifier(value["projectId"], "binding projectId")
+    records = []
+    previous_hash = "missing"
+    previous_project = None
+    seen_ids = set()
+    for pointer in value["records"]:
+        if not isinstance(pointer, dict) or set(pointer) != {"migrationId", "sha256"}:
+            _fail("Invalid project binding history pointer")
+        migration_id = _canonical_uuid(pointer["migrationId"], "migrationId")
+        _assert_hash(pointer["sha256"], "history sha256")
+        record_raw = _binding_bytes(project, _binding_history_path(migration_id))
+        if record_raw is None or _sha(record_raw) != pointer["sha256"]:
+            _fail("Project binding history is missing or changed")
+        record = _binding_json(record_raw, "binding history")
+        _binding_validate_record(project, record)
+        for snapshot in record["files"]:
+            if snapshot["path"] == BINDING_FILES["upgradeHub"]:
+                archive = f".project-flow/project-binding-history/{migration_id}.upgrade-hub.json"
+                if _binding_bytes(project, archive) != _binding_unblob(snapshot["before"]):
+                    _fail("Immutable historical hub intent archive is missing or changed")
+        if record["migrationId"] != migration_id or record["previousRecordHash"] != previous_hash:
+            _fail("Project binding history chain is broken")
+        if previous_project is not None and record["oldProjectId"] != previous_project:
+            _fail("Project binding identity chain is broken")
+        if record["oldProjectId"] == record["newProjectId"] or record["newProjectId"] in seen_ids:
+            _fail("Project binding identity chain contains a cycle")
+        seen_ids.add(record["oldProjectId"])
+        seen_ids.add(record["newProjectId"])
+        previous_project = record["newProjectId"]
+        previous_hash = pointer["sha256"]
+        records.append(record)
+    if previous_project != value["projectId"]:
+        _fail("Project binding current identity does not match history")
+    return value, records
+
+
+def _binding_historical_rotation(project: Project, planning: dict, continuation: dict) -> bool:
+    registry, records = _binding_registry(project)
+    if registry is None or registry["projectId"] != planning["projectId"]:
+        return False
+    immutable = ("generation", "predecessorThreadId", "hubThreadId", "rotationRequest", "rotationToken", "intent", "clientThreadId")
+    for record in records:
+        snapshot = next((item for item in record["files"] if item["path"] == BINDING_FILES["planning"]), None)
+        if snapshot is None or snapshot["before"] is None:
+            continue
+        original = _binding_json(_binding_unblob(snapshot["before"]), "historical planning")
+        if original["creationToken"] != planning["creationToken"]:
+            continue
+        for old in original.get("continuations", []):
+            if all(old.get(key) == continuation.get(key) for key in immutable) and (old.get("threadId") is None or old["threadId"] == continuation.get("threadId")):
+                return True
+    return False
+
+
+def _binding_validate_input(project: Project, supplied: dict) -> None:
+    fields = {"schemaVersion", "migrationId", "ownerId", "projectPath", "oldProjectId", "newProjectId", "hubThreadId", "requestId", "executorThreadId", "expected", "evidence"}
+    if set(supplied) != fields or supplied["schemaVersion"] != 1:
+        _fail("Unknown project binding input schema")
+    for key in ("migrationId", "ownerId", "hubThreadId", "requestId", "executorThreadId"):
+        _canonical_uuid(supplied[key], key)
+    for key in ("oldProjectId", "newProjectId"):
+        _opaque_identifier(supplied[key], key)
+    if supplied["oldProjectId"] == supplied["newProjectId"] or supplied["hubThreadId"] == supplied["executorThreadId"]:
+        _fail("Binding migration requires different project IDs and a separate executor")
+    if supplied["projectPath"] != str(project.root):
+        _fail("Binding migration path does not match the exact project")
+    expected = supplied["expected"]
+    if not isinstance(expected, dict) or set(expected) != set(BINDING_FILES):
+        _fail("Binding migration needs exact CAS values for every registry")
+    for digest in expected.values():
+        if digest != "missing":
+            _assert_hash(digest, "expected binding hash")
+    evidence = supplied["evidence"]
+    evidence_fields = {"authority", "nativeProjects", "nativeRefs", "authorizationRefs", "barrierRefs", "emptySnapshotRefs", "confirmedOldHubInactive", "confirmedOldChatsPaused", "confirmedEmptySnapshot"}
+    if not isinstance(evidence, dict) or set(evidence) != evidence_fields or evidence["authority"] != "caller-supplied-not-authenticated":
+        _fail("Binding evidence must be explicit caller-supplied, not helper-authenticated")
+    for key in ("nativeRefs", "authorizationRefs", "barrierRefs", "emptySnapshotRefs"):
+        _resume_references(evidence[key], key, required=True)
+    for key in ("confirmedOldHubInactive", "confirmedOldChatsPaused", "confirmedEmptySnapshot"):
+        if evidence[key] is not True:
+            _fail(f"Binding evidence requires {key}")
+    projects = evidence["nativeProjects"]
+    if not isinstance(projects, list) or len(projects) > 1000:
+        _fail("Native project evidence must be a bounded complete list")
+    seen = set()
+    matches = []
+    for native in projects:
+        if not isinstance(native, dict) or set(native) != {"projectId", "projectPath", "hostId"}:
+            _fail("Invalid native project evidence schema")
+        _opaque_identifier(native["projectId"], "native projectId")
+        _opaque_identifier(native["projectPath"], "native projectPath")
+        _opaque_identifier(native["hostId"], "native hostId")
+        if native["projectId"] in seen or native["projectId"] == supplied["oldProjectId"]:
+            _fail("Old native project still exists or project evidence is ambiguous")
+        seen.add(native["projectId"])
+        same_path = os.path.normcase(os.path.abspath(native["projectPath"])) == os.path.normcase(str(project.root))
+        if same_path or native["projectId"] == supplied["newProjectId"]:
+            matches.append(native)
+    if len(matches) != 1 or matches[0]["projectId"] != supplied["newProjectId"] or matches[0]["hostId"] != "local" or os.path.normcase(os.path.abspath(matches[0]["projectPath"])) != os.path.normcase(str(project.root)):
+        _fail("New native project must uniquely bind this exact local path")
+
+
+def _binding_input(project: Project, input_file: str) -> dict:
+    raw = _input_bytes(input_file, "binding input")
+    if len(raw) > 1024 * 1024:
+        _fail("Binding input exceeds metadata limit")
+    supplied = _binding_json(raw, "binding input")
+    _binding_validate_input(project, supplied)
+    return supplied
+
+
+def _binding_snapshot(project: Project) -> tuple[dict, dict]:
+    snapshots = {key: _binding_bytes(project, path) for key, path in BINDING_FILES.items()}
+    return snapshots, {key: _binding_hash(raw) for key, raw in snapshots.items()}
+
+
+def _binding_prepare(project: Project, supplied: dict) -> dict:
+    if _journal_exists(project):
+        _fail("Project memory pair transaction must be recovered before binding migration")
+    snapshots, hashes = _binding_snapshot(project)
+    if hashes != supplied["expected"]:
+        _fail("Project binding CAS conflict; reread every registry")
+    hub = _hub(project, supplied["oldProjectId"], supplied["hubThreadId"])
+    registry, records = _binding_registry(project)
+    if registry is not None and registry["projectId"] != supplied["oldProjectId"]:
+        _fail("Binding registry disagrees with old project identity")
+    if any(supplied["newProjectId"] in (item["oldProjectId"], item["newProjectId"]) for item in records):
+        _fail("Project migration cannot return to a historical project identity")
+    files = []
+    for key in ("hub", "planning", "resume", "upgradeHub"):
+        before = snapshots[key]
+        if before is None:
+            continue
+        value = _binding_json(before, key)
+        if value.get("projectId") != supplied["oldProjectId"] or value.get("projectPath") != str(project.root):
+            # Completed refresh intents are historical, and can predate earlier migrations.
+            if key != "upgradeHub" or value.get("state") != "complete":
+                _fail(f"{key} does not match the old project binding")
+        if key == "planning":
+            _validate_planning(project, value)
+            if value["hubThreadId"] != hub["threadId"] or value["state"] == "creating":
+                _fail("Resolve original planning identity before migration")
+        elif key == "resume":
+            _resume_current(project)
+        elif key == "upgradeHub":
+            _refresh_read(project)
+            if value["state"] != "complete":
+                _fail("An unfinished old hub refresh blocks project migration")
+        if key != "upgradeHub":
+            value["projectId"] = supplied["newProjectId"]
+            after = (_json_line(value) + "\n").encode("utf-8")
+        else:
+            after = before
+        files.append({"path": BINDING_FILES[key], "beforeSha256": _sha(before), "afterSha256": _sha(after), "before": _binding_blob(before), "after": _binding_blob(after)})
+    return dict(supplied, previousRecordHash="missing" if not records else registry["records"][-1]["sha256"], createdAt=_utc_now(), files=files)
+
+
+def _binding_validate_record(project: Project, record: dict) -> None:
+    input_fields = {"schemaVersion", "migrationId", "ownerId", "projectPath", "oldProjectId", "newProjectId", "hubThreadId", "requestId", "executorThreadId", "expected", "evidence"}
+    if set(record) != input_fields | {"previousRecordHash", "createdAt", "files"}:
+        _fail("Invalid binding history record schema")
+    _binding_validate_input(project, {key: record[key] for key in input_fields})
+    if record["previousRecordHash"] != "missing":
+        _assert_hash(record["previousRecordHash"], "previousRecordHash")
+    _opaque_identifier(record["createdAt"], "binding timestamp")
+    files = record["files"]
+    if not isinstance(files, list) or not files or len(files) > 4:
+        _fail("Invalid binding file snapshots")
+    seen = set()
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"path", "beforeSha256", "afterSha256", "before", "after"}:
+            _fail("Invalid binding file snapshot schema")
+        if item["path"] not in set(BINDING_FILES.values()) - {BINDING_INDEX} or item["path"] in seen:
+            _fail("Invalid or duplicate binding snapshot path")
+        seen.add(item["path"])
+        for phase in ("before", "after"):
+            raw = _binding_unblob(item[phase])
+            if raw is None or len(raw) > 2 * 1024 * 1024 or _binding_hash(raw) != item[phase + "Sha256"]:
+                _fail("Binding snapshot hash mismatch")
+        key = next(key for key, path in BINDING_FILES.items() if path == item["path"])
+        if record["expected"][key] != item["beforeSha256"]:
+            _fail("Binding snapshot does not match original CAS")
+        before_value = _binding_json(_binding_unblob(item["before"]), "original binding snapshot")
+        if before_value.get("projectPath") != str(project.root):
+            _fail("Binding snapshot belongs to another path")
+        if key == "upgradeHub":
+            if before_value.get("state") != "complete" or item["before"] != item["after"]:
+                _fail("Historical refresh intent must remain byte-identical and complete")
+        else:
+            if before_value.get("projectId") != record["oldProjectId"]:
+                _fail("Binding snapshot has a different original identity")
+            after_value = dict(before_value, projectId=record["newProjectId"])
+            if _binding_unblob(item["after"]) != (_json_line(after_value) + "\n").encode():
+                _fail("Binding migration may only change the top-level current project identity")
+        if key == "hub" and before_value.get("threadId") != record["hubThreadId"]:
+            _fail("Binding snapshot does not bind the exact original hub")
+    if BINDING_FILES["hub"] not in seen:
+        _fail("Binding snapshot is missing original hub")
+    if seen != {path for key, path in BINDING_FILES.items() if key != "binding" and record["expected"][key] != "missing"}:
+        _fail("Binding snapshot set differs from original CAS inventory")
+
+
+def _binding_read(project: Project) -> dict:
+    with _locked(project, binding_recovery=True):
+        journal = _load_object(_binding_path(project, BINDING_JOURNAL), "binding journal", missing_ok=True)
+        _, hashes = _binding_snapshot(project)
+        if journal is not None:
+            _binding_validate_journal(project, journal)
+            record = journal["record"]
+            return {"pending": True, "migrationId": record["migrationId"], "ownerId": record["ownerId"], "oldProjectId": record["oldProjectId"], "newProjectId": record["newProjectId"], "projectPath": str(project.root), "expected": hashes, "authority": "caller-supplied-not-authenticated"}
+        registry, records = _binding_registry(project)
+        hub = _current_hub(project)
+        history = [{key: record[key] for key in ("migrationId", "oldProjectId", "newProjectId", "hubThreadId", "requestId", "executorThreadId")} for record in records]
+        return {"pending": False, "projectPath": str(project.root), "projectId": hub["projectId"], "hubThreadId": hub["threadId"], "binding": registry, "records": len(records), "history": history, "expected": hashes, "authority": "caller-supplied-not-authenticated"}
+
+
+def _binding_plan(project: Project, supplied: dict) -> dict:
+    with _locked(project):
+        record = _binding_prepare(project, supplied)
+        if os.path.lexists(project.root / ".project-flow/bootstrap.lock"):
+            _fail("Existing bootstrap lock blocks project migration")
+        return {"migrationId": record["migrationId"], "oldProjectId": record["oldProjectId"], "newProjectId": record["newProjectId"], "projectPath": str(project.root), "files": [{key: item[key] for key in ("path", "beforeSha256", "afterSha256")} for item in record["files"]], "authority": "caller-supplied-not-authenticated"}
+
+
+@contextlib.contextmanager
+def _binding_bootstrap(project: Project, record: dict):
+    """Hold the same bootstrap exclusion as both engines, without stealing leases."""
+    path = _binding_path(project, ".project-flow/bootstrap.lock")
+    created = not os.path.lexists(path)
+    supplied = {key: value for key, value in record.items() if key not in {"previousRecordHash", "createdAt", "files"}}
+    input_hash = hashlib.sha256(json.dumps(supplied, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    expected_phase = "project_binding:" + record["migrationId"] + ":" + input_hash
+    descriptor = -1
+    native = None
+    kernel = None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+        native = kernel.CreateFileW(str(path), 0xC0010000, 0, None, 1 if created else 3, 0x00200080, None)
+        if native == wintypes.HANDLE(-1).value:
+            _fail(f"Bootstrap lock is busy or unavailable: {ctypes.get_last_error()}")
+        descriptor = msvcrt.open_osfhandle(native, os.O_RDWR | os.O_BINARY)
+    else:
+        import fcntl
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        if created:
+            flags |= os.O_CREAT | os.O_EXCL
+        try:
+            descriptor = os.open(path, flags, 0o600)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if descriptor >= 0:
+                os.close(descriptor)
+            _fail(f"Bootstrap lock is busy or unavailable: {exc}")
+    cleanup = False
+    try:
+        if created:
+            now = _utc_now()
+            lease = {"schemaVersion": 2, "projectId": record["oldProjectId"], "projectPath": str(project.root), "ownerId": record["ownerId"], "threadId": record["executorThreadId"], "phase": expected_phase, "createdAt": now, "renewedAt": now, "expiresAt": (_datetime.datetime.now(_datetime.timezone.utc) + _datetime.timedelta(seconds=300)).isoformat().replace("+00:00", "Z"), "replacement": None}
+            os.write(descriptor, (_json_line(lease) + "\n").encode())
+            os.fsync(descriptor)
+        else:
+            with os.fdopen(os.dup(descriptor), "rb") as reader:
+                lease = _binding_json(reader.read(), "migration bootstrap lock")
+            if any(lease.get(key) != value for key, value in {"schemaVersion": 2, "projectId": record["oldProjectId"], "projectPath": str(project.root), "ownerId": record["ownerId"], "threadId": record["executorThreadId"], "phase": expected_phase, "replacement": None}.items()):
+                _fail("Existing bootstrap lock belongs to another operation; never removed")
+        yield
+        cleanup = True
+    finally:
+        # Before publication no registry write occurred; discard only a lease we created.
+        if created and not os.path.lexists(project.root / BINDING_JOURNAL):
+            cleanup = True
+        if cleanup:
+            if os.name == "nt":
+                import ctypes
+                delete = ctypes.c_ubyte(1)
+                if not kernel.SetFileInformationByHandle(native, 4, ctypes.byref(delete), 1):
+                    os.close(descriptor)
+                    _fail(f"Cannot release migration bootstrap lock: {ctypes.get_last_error()}")
+            else:
+                current = path.lstat()
+                opened = os.fstat(descriptor)
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                    os.close(descriptor)
+                    _fail("Bootstrap lock path changed; refusing removal")
+                path.unlink()
+        os.close(descriptor)
+
+
+def _binding_validate_journal(project: Project, journal: dict) -> None:
+    if set(journal) != {"schemaVersion", "record", "beforeIndex", "afterIndex"} or journal["schemaVersion"] != 1:
+        _fail("Invalid project binding journal schema")
+    _binding_validate_record(project, journal["record"])
+    before = _binding_unblob(journal["beforeIndex"])
+    if _binding_hash(before) != journal["record"]["expected"]["binding"]:
+        _fail("Binding journal original index hash mismatch")
+    after = _binding_unblob(journal["afterIndex"])
+    if after is None:
+        _fail("Binding journal has no target index")
+    index = _binding_json(after, "binding target index")
+    original = [] if before is None else _binding_json(before, "binding original index")["records"]
+    record = journal["record"]
+    expected = {"schemaVersion": 1, "projectPath": str(project.root), "projectId": record["newProjectId"], "records": original + [{"migrationId": record["migrationId"], "sha256": _sha((_json_line(record) + "\n").encode())}]}
+    if index != expected:
+        _fail("Binding journal target index is inconsistent")
+
+
+def _binding_immutable(project: Project, relative: str, raw: bytes) -> None:
+    _ensure_directory(project.root.joinpath(*_safe_relative(relative, "immutable binding path").parts).parent, project.root)
+    existing = _binding_bytes(project, relative)
+    if existing is None:
+        path = _binding_path(project, relative)
+        temporary = path.with_name(path.name + ".binding-tmp-" + uuid.uuid4().hex)
+        try:
+            _write_exclusive(temporary, raw, project.root)
+            # A hard-link publish is atomic and never overwrites an existing immutable name.
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                if _binding_bytes(project, relative) != raw:
+                    _fail("Immutable binding history appeared with conflicting content")
+            _fsync_directory(path.parent)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+    elif existing != raw:
+        _fail("Immutable project binding history changed; refusing overwrite")
+
+
+def _binding_finish(project: Project, journal: dict) -> dict:
+    _binding_validate_journal(project, journal)
+    _binding_marker_matches(project, journal)
+    record = journal["record"]
+    record_raw = (_json_line(record) + "\n").encode()
+    # Preflight all targets before any recovery write; unknown bytes are never overwritten.
+    for item in record["files"]:
+        current = _binding_bytes(project, item["path"])
+        if _binding_hash(current) not in (item["beforeSha256"], item["afterSha256"]):
+            _fail("Third-party registry changes block binding recovery")
+    for key, path in BINDING_FILES.items():
+        if key != "binding" and record["expected"][key] == "missing" and _binding_bytes(project, path) is not None:
+            _fail("A previously missing registry appeared during binding recovery")
+    before_index = _binding_unblob(journal["beforeIndex"])
+    after_index = _binding_unblob(journal["afterIndex"])
+    if _binding_bytes(project, BINDING_INDEX) not in (before_index, after_index):
+        _fail("Third-party binding index changes block recovery")
+    # Caller holds transaction then bootstrap; recovery never reacquires them out of order.
+    with contextlib.nullcontext():
+        _binding_immutable(project, _binding_history_path(record["migrationId"]), record_raw)
+        for item in record["files"]:
+            _binding_marker_matches(project, journal)
+            if item["path"] == BINDING_FILES["upgradeHub"]:
+                _binding_immutable(project, f".project-flow/project-binding-history/{record['migrationId']}.upgrade-hub.json", _binding_unblob(item["before"]))
+            after = _binding_unblob(item["after"])
+            current = _binding_bytes(project, item["path"])
+            if _binding_hash(current) == item["beforeSha256"] and current != after:
+                _atomic_write(_binding_path(project, item["path"]), after, project.root)
+            elif current != after:
+                _fail("Registry changed during binding recovery")
+        _binding_marker_matches(project, journal)
+        if _binding_bytes(project, BINDING_INDEX) == before_index:
+            _atomic_write(_binding_path(project, BINDING_INDEX), after_index, project.root)
+        elif _binding_bytes(project, BINDING_INDEX) != after_index:
+            _fail("Binding index changed during commit")
+        _binding_registry(project)
+        _hub(project, record["newProjectId"], record["hubThreadId"])
+        if _binding_bytes(project, BINDING_FILES["planning"]) is not None:
+            _validate_planning(project, _load_object(project.planning_path, "planning registry"))
+    return {"committed": True, "migrationId": record["migrationId"], "ownerId": record["ownerId"], "projectId": record["newProjectId"], "authority": "caller-supplied-not-authenticated"}
+
+
+def _binding_marker_matches(project: Project, journal: dict) -> None:
+    if _binding_bytes(project, BINDING_JOURNAL) != (_json_line(journal) + "\n").encode():
+        _fail("Project binding journal changed; refusing another owner's contents")
+
+
+def _binding_clear_marker(project: Project, journal: dict) -> None:
+    # Called only after the bootstrap handle was successfully released.
+    _binding_marker_matches(project, journal)
+    _binding_path(project, BINDING_JOURNAL).unlink()
+    _fsync_directory(project.root / CONTROL)
+
+
+def _binding_apply(project: Project, supplied: dict) -> dict:
+    with _locked(project):
+        _, records = _binding_registry(project)
+        for previous in records:
+            if previous["migrationId"] == supplied["migrationId"]:
+                if any(previous.get(key) != value for key, value in supplied.items()):
+                    _fail("Migration ID already belongs to different original inputs")
+                _hub(project, supplied["newProjectId"], supplied["hubThreadId"])
+                return {"committed": True, "alreadyCommitted": True, "migrationId": supplied["migrationId"], "ownerId": supplied["ownerId"], "projectId": supplied["newProjectId"]}
+        record = _binding_prepare(project, supplied)
+        before = _binding_bytes(project, BINDING_INDEX)
+        current = [] if before is None else _binding_json(before, "binding index")["records"]
+        after = {"schemaVersion": 1, "projectPath": str(project.root), "projectId": supplied["newProjectId"], "records": current + [{"migrationId": supplied["migrationId"], "sha256": _sha((_json_line(record) + "\n").encode())}]}
+        journal = {"schemaVersion": 1, "record": record, "beforeIndex": _binding_blob(before), "afterIndex": _binding_blob((_json_line(after) + "\n").encode())}
+        if os.path.lexists(project.root / ".project-flow/bootstrap.lock"):
+            _fail("Existing bootstrap lock blocks project migration")
+        # Publish recoverable inputs before any owner resource can be left behind.
+        # Updated engines serialize on transaction.lock; unsupported old engines
+        # must already be stopped by the caller's native coordination gate.
+        _binding_immutable(project, BINDING_JOURNAL, (_json_line(journal) + "\n").encode())
+        with _binding_bootstrap(project, record):
+            result = _binding_finish(project, journal)
+        _binding_clear_marker(project, journal)
+        return result
+
+
+def _binding_resume(project: Project, migration_id: str, owner_id: str) -> dict:
+    _canonical_uuid(migration_id, "migrationId")
+    _canonical_uuid(owner_id, "ownerId")
+    with _locked(project, binding_recovery=True):
+        journal = _load_object(_binding_path(project, BINDING_JOURNAL), "binding journal", missing_ok=True)
+        if journal is None:
+            _, records = _binding_registry(project)
+            matches = [item for item in records if item["migrationId"] == migration_id and item["ownerId"] == owner_id]
+            if len(matches) != 1:
+                _fail("No exact migration/owner exists to resume")
+            _hub(project, matches[0]["newProjectId"], matches[0]["hubThreadId"])
+            return {"committed": True, "alreadyCommitted": True, "migrationId": migration_id, "ownerId": owner_id, "projectId": matches[0]["newProjectId"]}
+        _binding_validate_journal(project, journal)
+        if journal["record"]["migrationId"] != migration_id or journal["record"]["ownerId"] != owner_id:
+            _fail("Pending migration identity/owner does not match; no new attempt permitted")
+        if _journal_exists(project):
+            _fail("Pending project memory journal blocks binding recovery")
+        with _binding_bootstrap(project, journal["record"]):
+            result = _binding_finish(project, journal)
+        _binding_clear_marker(project, journal)
+        return result
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Local CAS persistence for project plan/state; it does not call chat APIs or schedule tasks.",
@@ -1512,12 +2320,45 @@ def _parser() -> argparse.ArgumentParser:
     refresh_stage.add_argument("--token", required=True)
     refresh_stage.add_argument("--stage", required=True, choices=("committed", "retired", "complete"))
     refresh_stage.add_argument("--confirmed-native-evidence", action="store_true")
+    resume_read_parser = sub.add_parser("resume-read", help="read pending recovery metadata and current rule fingerprints")
+    resume_read_parser.add_argument("--project", required=True)
+    resume_register_parser = sub.add_parser("resume-register", help="CAS-merge exact paused task references after a verified upgrade")
+    resume_register_parser.add_argument("--project", required=True)
+    resume_register_parser.add_argument("--records-file", required=True)
+    resume_register_parser.add_argument("--expected-resume", required=True)
+    resume_verify_parser = sub.add_parser("resume-verify", help="record caller-supplied recovery evidence; does not authenticate native or human approval")
+    resume_verify_parser.add_argument("--project", required=True)
+    resume_verify_parser.add_argument("--thread-id", required=True)
+    resume_verify_parser.add_argument("--evidence-file", required=True)
+    resume_verify_parser.add_argument("--expected-resume", required=True)
+    for name in ("project-binding-read", "project-binding-plan", "project-binding-apply", "project-binding-resume"):
+        binding = sub.add_parser(name, help="same-path project binding migration; native/human evidence is caller supplied")
+        binding.add_argument("--project", required=True)
+        if name in ("project-binding-plan", "project-binding-apply"):
+            binding.add_argument("--input-file", required=True)
+        elif name == "project-binding-resume":
+            binding.add_argument("--migration-id", required=True)
+            binding.add_argument("--owner-id", required=True)
     return parser
 
 
 def run(arguments: list[str]) -> dict:
     args = _parser().parse_args(arguments)
     project = Project(args.project)
+    if args.command == "project-binding-read":
+        return _binding_read(project)
+    if args.command == "project-binding-plan":
+        return _binding_plan(project, _binding_input(project, args.input_file))
+    if args.command == "project-binding-apply":
+        return _binding_apply(project, _binding_input(project, args.input_file))
+    if args.command == "project-binding-resume":
+        return _binding_resume(project, args.migration_id, args.owner_id)
+    if args.command == "resume-read":
+        return resume_read(project)
+    if args.command == "resume-register":
+        return resume_register(project, args.records_file, args.expected_resume)
+    if args.command == "resume-verify":
+        return resume_verify(project, args.thread_id, args.evidence_file, args.expected_resume)
     if args.command == "read":
         return read_memory(project)
     if args.command == "save":

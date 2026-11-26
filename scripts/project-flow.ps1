@@ -5,23 +5,51 @@ $script:EngineRoot=Split-Path -Parent $MyInvocation.MyCommand.Path;$script:Plugi
 $script:Utf8NoBom=[Text.UTF8Encoding]::new($false);$script:Utf8Strict=[Text.UTF8Encoding]::new($false,$true);$OutputEncoding=$script:Utf8NoBom;[Console]::OutputEncoding=$script:Utf8NoBom
 $script:ControlRootName=".project-flow";$script:BackupRootName=".project-flow-backup";$script:ManifestRelative=".project-flow/manifest.json";$script:BootstrapStaleSeconds=300
 $script:ValidPolicies=@("seed_once","merge_manual","structured_manual","replace_if_unmodified");$script:ValidRenderModes=@("none","project_name","project_name_json");$script:ValidOwnership=@("plugin","mixed","project");$script:ValidConflictResolution=@("upstream_wins","preserve_markdown_sections","preserve");$script:FlowContext=$null
-function Set-FlowContext([string]$Target,[string]$ProjectName=""){$root=[IO.Path]::GetFullPath($Target);if(-not(Test-Path -LiteralPath $root -PathType Container)){throw "Target directory does not exist: $root"};$item=Get-Item -LiteralPath $root -Force;if(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "Target directory must not be a symbolic link, junction, or reparse point: $root"};$script:FlowContext=[pscustomobject]@{TargetRoot=$root;PluginRoot=$script:PluginRoot;ProjectName=$ProjectName}}
+function Assert-NoPendingProjectBinding {
+    $path = Resolve-TargetPath ".project-flow/project-binding.journal.json" -AllowControl
+    if (Test-Path -LiteralPath $path) { throw "Project binding migration is pending; use the exact project-binding-resume request before ordinary engine operations." }
+}
+function Set-FlowContext([string]$Target,[string]$ProjectName=""){$root=[IO.Path]::GetFullPath($Target);if(-not(Test-Path -LiteralPath $root -PathType Container)){throw "Target directory does not exist: $root"};$item=Get-Item -LiteralPath $root -Force;if(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "Target directory must not be a symbolic link, junction, or reparse point: $root"};$script:FlowContext=[pscustomobject]@{TargetRoot=$root;PluginRoot=$script:PluginRoot;ProjectName=$ProjectName};Assert-NoPendingProjectBinding}
 function Test-SafeRelative([string]$RelativePath,[switch]$AllowControl){if([string]::IsNullOrWhiteSpace($RelativePath)-or[IO.Path]::IsPathRooted($RelativePath)-or$RelativePath.Contains("\")-or$RelativePath-match"^[A-Za-z]:"){return $false};foreach($character in $RelativePath.ToCharArray()){if([char]::IsControl($character)){return $false}};$parts=$RelativePath.Split('/');if(@($parts|Where-Object{$_-in@("",".","..")}).Count){return $false};if(-not$AllowControl-and$parts[0]-in@($script:ControlRootName,$script:BackupRootName)){return $false};return $true}
 function Assert-WithinRoot([string]$Path,[string]$Root,[string]$Label){$full=[IO.Path]::GetFullPath($Path);$base=[IO.Path]::GetFullPath($Root);$prefix=$base.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar;if($full-ne$base-and-not$full.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){throw "$Label escapes its root: $full"}}
 function Resolve-TargetPath([string]$RelativePath,[switch]$AllowControl){if(-not(Test-SafeRelative $RelativePath -AllowControl:$AllowControl)){throw "Unsafe relative target path: $RelativePath"};$root=$script:FlowContext.TargetRoot;$full=[IO.Path]::GetFullPath((Join-Path $root ($RelativePath.Replace('/',[IO.Path]::DirectorySeparatorChar))));Assert-WithinRoot $full $root "Target path";$current=$root;foreach($part in $RelativePath.Split('/')){$current=Join-Path $current $part;$item=Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue;if($null-eq$item){break};if(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "Refusing target path through a symbolic link, junction, or reparse point: $current"}};return $full}
 function Resolve-PluginPath([string]$RelativePath,[string]$Label="plugin input",[switch]$AllowMissingTail){if(-not(Test-SafeRelative $RelativePath -AllowControl)){throw "Unsafe plugin input path: $RelativePath"};$root=$script:PluginRoot;$full=[IO.Path]::GetFullPath((Join-Path $root ($RelativePath.Replace('/',[IO.Path]::DirectorySeparatorChar))));Assert-WithinRoot $full $root $Label;$current=$root;$missing=$false;foreach($part in $RelativePath.Split('/')){$current=Join-Path $current $part;if($missing){continue};$item=Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue;if($null-eq$item){if($AllowMissingTail){$missing=$true;continue};throw "$Label is missing or unsafe: $RelativePath"};if(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0){throw "$Label path uses a symbolic link, junction, or reparse point: $RelativePath"}};if(-not$missing){$item=Get-Item -LiteralPath $full -Force;if($item.PSIsContainer){throw "$Label is not a regular file: $RelativePath"}};return $full}
 function Ensure-SafeDirectory([string]$Directory){$root=$script:FlowContext.TargetRoot;$full=[IO.Path]::GetFullPath($Directory);Assert-WithinRoot $full $root "Directory";if($full-eq$root){return};$prefix=$root.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar;$current=$root;foreach($part in $full.Substring($prefix.Length).Split([char[]]@('\','/'),[StringSplitOptions]::RemoveEmptyEntries)){$current=Join-Path $current $part;$item=Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue;if($null-eq$item){[IO.Directory]::CreateDirectory($current)|Out-Null}elseif(-not$item.PSIsContainer-or(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0)){throw "Directory path is not a real directory: $current"}}}
-function Enter-TransactionLock {
+function Enter-TransactionLock([switch]$EphemeralIfMissing) {
+    Assert-NoPendingProjectBinding
+    if ($null -ne $script:HeldTransactionHandle) {
+        if (-not [string]::Equals($script:HeldTransactionRoot, $script:FlowContext.TargetRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Cannot reuse a transaction lock for a different project root."
+        }
+        $script:HeldTransactionDepth++
+        return $script:HeldTransactionHandle
+    }
     $path = Resolve-TargetPath "$script:ControlRootName/transaction.lock" -AllowControl
     Ensure-SafeDirectory (Split-Path -Parent $path)
     $handle = $null
     try {
-        $handle = [IO.File]::Open($path,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        if ($EphemeralIfMissing) {
+            try {
+                # DeleteOnClose belongs only to this atomic CreateNew owner.
+                # Share=None excludes other opens until the same handle deletes.
+                $handle = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
+            } catch [IO.IOException] {
+                if (-not (Test-Path -LiteralPath $path)) { throw }
+                $handle = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+            }
+        } else {
+            $handle = [IO.File]::Open($path,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        }
+        [void](Resolve-TargetPath "$script:ControlRootName/transaction.lock" -AllowControl)
         if ($handle.Length -lt 1) { $handle.SetLength(1) }
         try { $handle.Lock(0,1) } catch {
             $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
             if ($cause -isnot [PlatformNotSupportedException]) { throw }
         }
+        Assert-NoPendingProjectBinding
+        $script:HeldTransactionHandle = $handle
+        $script:HeldTransactionRoot = $script:FlowContext.TargetRoot
+        $script:HeldTransactionDepth = 1
         return $handle
     } catch [IO.IOException] {
         if ($null -ne $handle) { $handle.Dispose() }
@@ -31,7 +59,19 @@ function Enter-TransactionLock {
         throw
     }
 }
-function Exit-TransactionLock([IO.FileStream]$Handle) { if ($null -ne $Handle) { try { $Handle.Unlock(0,1) } catch { } finally { $Handle.Dispose() } } }
+function Exit-TransactionLock([IO.FileStream]$Handle) {
+    if ($null -eq $Handle) { return }
+    if ($Handle -eq $script:HeldTransactionHandle -and $script:HeldTransactionDepth -gt 1) {
+        $script:HeldTransactionDepth--
+        return
+    }
+    try { $Handle.Unlock(0,1) } catch { } finally {
+        $Handle.Dispose()
+        $script:HeldTransactionHandle = $null
+        $script:HeldTransactionRoot = $null
+        $script:HeldTransactionDepth = 0
+    }
+}
 function Test-SafeFile([string]$Path,[string]$Label){$item=Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue;if($null-eq$item){return $false};if($item.PSIsContainer-or(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0)){throw "$Label exists and is not a safe regular file: $Path"};return $true}
 function ConvertFrom-Utf8Bytes([byte[]]$Bytes,[string]$Label){$offset=if($Bytes.Length-ge3-and$Bytes[0]-eq0xEF-and$Bytes[1]-eq0xBB-and$Bytes[2]-eq0xBF){3}else{0};try{$text=$script:Utf8Strict.GetString($Bytes,$offset,$Bytes.Length-$offset)}catch{throw "$Label is not UTF-8 text: $($_.Exception.Message)"};return $text.Replace("`r`n","`n").Replace("`r","`n")}
 function Read-NormalizedText([string]$Path,[string]$Label){if(-not(Test-SafeFile $Path $Label)){throw "$Label is missing: $Path"};return ConvertFrom-Utf8Bytes ([IO.File]::ReadAllBytes($Path)) $Label}
@@ -979,7 +1019,7 @@ if(-not$Runtime){foreach($dir in Get-ChildItem -LiteralPath(Join-Path $pluginRoo
 
 $wp=Resolve-TargetPath ".agents/workflow.json";$w=if(Test-SafeFile $wp "workflow"){Json $wp workflow}else{Fail "missing workflow";$null}
 if($null-ne$w){
- Eq @($w.PSObject.Properties.Name|Sort-Object) @("bootstrap","documents","execution","paths","planning","project","project_memory","requests","rotation","schema_version","tasks","upgrade") workflow-fields
+ Eq @($w.PSObject.Properties.Name|Sort-Object) @("bootstrap","documents","execution","paths","planning","project","project_memory","requests","resume","rotation","schema_version","tasks","upgrade") workflow-fields
  Eq @($w.project.PSObject.Properties.Name|Sort-Object) @("name") project-fields
  Eq @($w.paths.PSObject.Properties.Name|Sort-Object) @("project_memory","project_plan","project_state","workflow_protocol") path-fields
  Eq @($w.tasks.PSObject.Properties.Name|Sort-Object) @("blocked_waiting_queued_occupy_slot","creation_omit_fields","hidden_agents_omit_fields","hidden_subagents_may_substitute","hub_occupies_slot","management_failure","max_active","model_policy","request_key","visible_execution_required") task-fields
@@ -990,6 +1030,60 @@ if($null-ne$w){
  Eq @($w.planning.PSObject.Properties.Name|Sort-Object) @("automatic_on_bootstrap","continuation_key","continuation_request_id","creation","interview","interview_completion","interview_memory","interview_rules","key","plan_initial_status","registry_path","role","unknown_creation","upgrade") planning-fields
  Eq @($w.bootstrap.PSObject.Properties.Name|Sort-Object) @("claim_title","existing_lock","fast_path","hub_replacement","lock_acquire","lock_inspect","lock_path","lock_release","lock_schema","recovery_path","registry_path","registry_schema","stale_after_seconds","stale_recovery","title_identity","unarchive") bootstrap-fields
  Eq @($w.bootstrap.hub_replacement.PSObject.Properties.Name|Sort-Object) @("authorization","commit_command","key","new_hub_state","old_hub_state","ordinary_task_create","post_cas_authority","pre_cas_authority","prepare_command","recovery","registry_token","retirement_order","third_hub") hub-replacement-fields
+ $resumeExpected = @'
+{
+  "registry_path": ".project-flow/resume.json",
+  "registry_schema": 1,
+  "registration_owner": "same_upgrade_task_after_verified_apply_refresh_and_barrier_release",
+  "candidate_identity": "exact_same_project_native_original_request_and_saved_checkpoint",
+  "candidate_states": [
+    "paused_archived",
+    "waiting"
+  ],
+  "exclude": [
+    "accepted_completed",
+    "superseded_predecessor",
+    "unresolved_identity"
+  ],
+  "helper_commands": [
+    "resume-read",
+    "resume-register",
+    "resume-verify"
+  ],
+  "target_version": "actual_deployed_manifest_not_fixed_version",
+  "existing_task": "preserve_thread_request_generation_scope_and_approval_references",
+  "automatic_wake": false,
+  "hooks": [
+    "SessionStart",
+    "UserPromptSubmit"
+  ],
+  "session_sources": [
+    "startup",
+    "resume",
+    "compact",
+    "fork"
+  ],
+  "hook_effect": "read_only_static_instruction_not_identity_or_approval_verification",
+  "hook_trust": "host_review_current_definition_and_script_no_bypass",
+  "checks": [
+    "identity",
+    "workspace",
+    "barrier",
+    "capacity",
+    "approval"
+  ],
+  "approval_states": [
+    "valid",
+    "review_required",
+    "not_applicable"
+  ],
+  "completion": "separate_file_deployment_hook_trigger_and_caller_verified_recovery_evidence",
+  "rollback": "restored_contract_stale_version_or_fingerprint_never_verified",
+  "rules": "skills/upgrade-project-flow/references/resume-check.md"
+}
+'@ | ConvertFrom-Json
+ Eq @($w.resume.PSObject.Properties.Name|Sort-Object) @($resumeExpected.PSObject.Properties.Name|Sort-Object) resume-fields
+ foreach($field in $resumeExpected.PSObject.Properties.Name){Eq $w.resume.$field $resumeExpected.$field "resume-$field"}
  Eq @($w.rotation.PSObject.Properties.Name|Sort-Object) @("ambiguous_archive","capacity","context_threshold","continue","key","mode","next_step","pause","successor_gate","ui_archive_hook") rotation-fields
  Eq @($w.upgrade.PSObject.Properties.Name|Sort-Object) @("attempt_deadline_seconds","barrier","barrier_owner","coordinator_claim","discovery","hub_refresh","observe","post_handoff_owner","protocol","reconcile","request_key","transaction_key","transaction_task_role","zero_active_fast_path") upgrade-fields
  Eq @($w.upgrade.hub_refresh.PSObject.Properties.Name|Sort-Object) @("authorization","barrier_exception","completion","creation","executor","intent_path","key","plan_and_rollback","planning","retirement") upgrade-hub-refresh-fields
@@ -1141,9 +1235,26 @@ if($null-ne$w){
 
 if(-not$Runtime){
  $skillFiles=@(Get-ChildItem -LiteralPath(Join-Path $pluginRoot skills)-Recurse -File|ForEach-Object{$_.FullName.Substring((Join-Path $pluginRoot skills).Length+1).Replace([char]92,[char]47)}|Sort-Object)
- $expectedSkills=@("bootstrap-project-flow/SKILL.md","bootstrap-project-flow/agents/openai.yaml","bootstrap-project-flow/references/native-tools.md","drawio-review/SKILL.md","drawio-review/agents/openai.yaml","guided-coding/SKILL.md","guided-coding/agents/openai.yaml","guided-coding/references/code-structure-template.md","grilling/SKILL.md","grilling/agents/openai.yaml","grill-me/SKILL.md","grill-me/agents/openai.yaml","upgrade-project-flow/SKILL.md","upgrade-project-flow/agents/openai.yaml","upgrade-project-flow/references/coordination.md","upgrade-project-flow/references/file-transaction.md","upgrade-project-flow/references/hub-refresh.md")|Sort-Object
+ $expectedSkills=@("bootstrap-project-flow/SKILL.md","bootstrap-project-flow/agents/openai.yaml","bootstrap-project-flow/references/native-tools.md","drawio-review/SKILL.md","drawio-review/agents/openai.yaml","guided-coding/SKILL.md","guided-coding/agents/openai.yaml","guided-coding/references/code-structure-template.md","grilling/SKILL.md","grilling/agents/openai.yaml","grill-me/SKILL.md","grill-me/agents/openai.yaml","upgrade-project-flow/SKILL.md","upgrade-project-flow/agents/openai.yaml","upgrade-project-flow/references/coordination.md","upgrade-project-flow/references/file-transaction.md","upgrade-project-flow/references/hub-refresh.md","upgrade-project-flow/references/resume-check.md")|Sort-Object
  Eq $skillFiles $expectedSkills skill-files
  Eq ([string]$plugin.skills) "./skills/" plugin-skills
+ Eq ([string]$plugin.hooks) "./hooks/hooks.json" plugin-hooks
+ try {
+  $hookConfig=Json (Resolve-PluginPath "hooks/hooks.json" "plugin hooks") "plugin hooks"
+  Eq @($hookConfig.hooks.PSObject.Properties.Name|Sort-Object) @("SessionStart","UserPromptSubmit") plugin-hook-events
+  foreach($event in @("SessionStart","UserPromptSubmit")){
+   $groups=@($hookConfig.hooks.$event);Eq $groups.Count 1 plugin-hook-groups
+   $handlers=@($groups[0].hooks);Eq $handlers.Count 1 plugin-hook-handlers
+   Eq ([string]$handlers[0].type) "command" plugin-hook-type
+   foreach($field in @("command","commandWindows")){
+    $launch=[string]$handlers[0].$field
+    if($launch-notmatch'PLUGIN_ROOT'-or$launch-notmatch'resume\.py'){Fail "Plugin hook launch must use PLUGIN_ROOT: $event"}
+   }
+   if($handlers[0].async){Fail "Plugin recovery hooks must run synchronously"}
+  }
+  [void](Resolve-PluginPath "hooks/resume.py" "plugin recovery hook")
+  if(-not(Test-Path -LiteralPath(Join-Path $pluginRoot "hooks/resume.py") -PathType Leaf)){Fail "plugin recovery hook missing"}
+ } catch {Fail $_.Exception.Message}
  foreach($skillName in @("grilling","grill-me","drawio-review","guided-coding")){try{
   $skill=Text (Resolve-PluginPath "skills/$skillName/SKILL.md" "bundled Skill")
   $frontmatter=[regex]::Match($skill,'\A---\n(.*?)\n---(?:\n|\z)',[Text.RegularExpressions.RegexOptions]::Singleline)
@@ -1179,5 +1290,26 @@ function Invoke-Rollback {
     return Invoke-Upgrade -Target $Target -Rollback $TransactionId
 }
 
-if($Command-eq"probe"){try{Invoke-Probe -Target $Target;exit 0}catch{Write-Error $_ -ErrorAction Continue;exit 1}}
-try{$code=switch($Command){"install"{Invoke-Install -Target $Target -ProjectName $ProjectName -Force:$Force -DryRun:$DryRun}"upgrade"{Invoke-Upgrade -Target $Target -Plan:$Plan -Apply:$Apply -Rollback $Rollback -AdoptFrom $AdoptFrom -ProjectName $ProjectName -AcceptLocal $AcceptLocal}"plan"{Invoke-Upgrade -Target $Target -Plan -AdoptFrom $AdoptFrom -ProjectName $ProjectName}"apply"{Invoke-Upgrade -Target $Target -Apply -AdoptFrom $AdoptFrom -ProjectName $ProjectName -AcceptLocal $AcceptLocal}"rollback"{if([string]::IsNullOrWhiteSpace($Rollback)){throw "rollback command requires -Rollback <transaction-id>"};Invoke-Rollback -Target $Target -TransactionId $Rollback}"validate"{if(Invoke-Validation -Target $Target -AllowPlaceholders:$AllowPlaceholders -Runtime:$Runtime){0}else{1}}"hub-read"{Invoke-HubRead -Target $Target -ProjectId $ProjectId}"hub-write"{Invoke-HubWrite -Target $Target -ProjectId $ProjectId -HubThreadId $HubThreadId -HubTitle $HubTitle -OwnerId $OwnerId}"hub-replacement-prepare"{Invoke-HubReplacementPrepare -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ExpectedHubThreadId $ExpectedHubThreadId -ExpectedRegistryToken $ExpectedRegistryToken -NewHubThreadId $NewHubThreadId -HubTitle $HubTitle -LeaseSeconds $LeaseSeconds -ConfirmedOldHubInactive:$ConfirmedOldHubInactive}"hub-replacement-commit"{Invoke-HubReplacementCommit -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId}"bootstrap-lock-inspect"{Invoke-BootstrapInspect -Target $Target -ProjectId $ProjectId}"bootstrap-lock-acquire"{Invoke-BootstrapAcquire -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ThreadId $ThreadId -Phase $Phase -LeaseSeconds $LeaseSeconds}"bootstrap-lock-renew"{Invoke-BootstrapRenew -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ThreadId $ThreadId -Phase $Phase -LeaseSeconds $LeaseSeconds}"bootstrap-lock-release"{Invoke-BootstrapRelease -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ConfirmedReplacementRetired:$ConfirmedReplacementRetired}"bootstrap-lock-recover"{Invoke-BootstrapRecover -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ThreadId $ThreadId -Phase $Phase -ExpectedOwnerId $ExpectedOwnerId -ExpectedRenewedAt $ExpectedRenewedAt -LeaseSeconds $LeaseSeconds -ConfirmedOwnerInactive:$ConfirmedOwnerInactive -ConfirmedOrphanedClaim:$ConfirmedOrphanedClaim}};if($null-eq$code){$code=0};exit([int]$code)}catch{Write-Error $_ -ErrorAction Continue;exit 1}
+$entryLock = $null
+try {
+    Set-FlowContext $Target $ProjectName
+    # All initialized-project operations share the file-transaction lock before
+    # any bootstrap lock. Uninitialized read-only probes remain non-mutating.
+    $control = Resolve-TargetPath ".project-flow" -AllowControl
+    if ((Test-Path -LiteralPath $control) -or $Command -in @("bootstrap-lock-acquire", "hub-replacement-prepare")) {
+        $readOnlyEntry = $Command -in @("probe", "validate", "plan", "hub-read", "bootstrap-lock-inspect") -or
+            ($Command -eq "install" -and $DryRun) -or
+            ($Command -eq "upgrade" -and -not $Apply -and [string]::IsNullOrWhiteSpace($Rollback))
+        $entryLock = Enter-TransactionLock -EphemeralIfMissing:$readOnlyEntry
+    }
+    if ($Command -eq "probe") {
+        # Probe is a data-producing PowerShell API: keep its JSON on the
+        # success pipeline, separate from the numeric command exit status.
+        Invoke-Probe -Target $Target
+        $code = 0
+    } else {
+    $code=switch($Command){"install"{Invoke-Install -Target $Target -ProjectName $ProjectName -Force:$Force -DryRun:$DryRun}"upgrade"{Invoke-Upgrade -Target $Target -Plan:$Plan -Apply:$Apply -Rollback $Rollback -AdoptFrom $AdoptFrom -ProjectName $ProjectName -AcceptLocal $AcceptLocal}"plan"{Invoke-Upgrade -Target $Target -Plan -AdoptFrom $AdoptFrom -ProjectName $ProjectName}"apply"{Invoke-Upgrade -Target $Target -Apply -AdoptFrom $AdoptFrom -ProjectName $ProjectName -AcceptLocal $AcceptLocal}"rollback"{if([string]::IsNullOrWhiteSpace($Rollback)){throw "rollback command requires -Rollback <transaction-id>"};Invoke-Rollback -Target $Target -TransactionId $Rollback}"validate"{if(Invoke-Validation -Target $Target -AllowPlaceholders:$AllowPlaceholders -Runtime:$Runtime){0}else{1}}"hub-read"{Invoke-HubRead -Target $Target -ProjectId $ProjectId}"hub-write"{Invoke-HubWrite -Target $Target -ProjectId $ProjectId -HubThreadId $HubThreadId -HubTitle $HubTitle -OwnerId $OwnerId}"hub-replacement-prepare"{Invoke-HubReplacementPrepare -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ExpectedHubThreadId $ExpectedHubThreadId -ExpectedRegistryToken $ExpectedRegistryToken -NewHubThreadId $NewHubThreadId -HubTitle $HubTitle -LeaseSeconds $LeaseSeconds -ConfirmedOldHubInactive:$ConfirmedOldHubInactive}"hub-replacement-commit"{Invoke-HubReplacementCommit -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId}"bootstrap-lock-inspect"{Invoke-BootstrapInspect -Target $Target -ProjectId $ProjectId}"bootstrap-lock-acquire"{Invoke-BootstrapAcquire -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ThreadId $ThreadId -Phase $Phase -LeaseSeconds $LeaseSeconds}"bootstrap-lock-renew"{Invoke-BootstrapRenew -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ThreadId $ThreadId -Phase $Phase -LeaseSeconds $LeaseSeconds}"bootstrap-lock-release"{Invoke-BootstrapRelease -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ConfirmedReplacementRetired:$ConfirmedReplacementRetired}"bootstrap-lock-recover"{Invoke-BootstrapRecover -Target $Target -ProjectId $ProjectId -OwnerId $OwnerId -ThreadId $ThreadId -Phase $Phase -ExpectedOwnerId $ExpectedOwnerId -ExpectedRenewedAt $ExpectedRenewedAt -LeaseSeconds $LeaseSeconds -ConfirmedOwnerInactive:$ConfirmedOwnerInactive -ConfirmedOrphanedClaim:$ConfirmedOrphanedClaim}};if($null-eq$code){$code=0}
+    }
+} catch { Write-Error $_ -ErrorAction Continue; $code=1 }
+finally { Exit-TransactionLock $entryLock }
+exit([int]$code)
