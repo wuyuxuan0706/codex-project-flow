@@ -24,7 +24,16 @@ jobs:
         run: ./tests/test.ps1
       - name: PowerShell and Git Bash interoperability
         shell: pwsh
-        run: ./tests/test-parity.ps1 -BaselineVersion 0.16.0 -RequirePosix
+        run: ./tests/test-parity.ps1 -BaselineVersion 0.18.0 -RequirePosix
+      - name: Cross-platform parity for canonical 0.17.0 baseline
+        shell: pwsh
+        run: ./tests/test-parity.ps1 -BaselineVersion 0.17.0 -RequirePosix
+      - name: Cross-platform parity for local 0.17.0 R1 variant
+        shell: pwsh
+        run: ./tests/test-parity.ps1 -BaselineVersion 0.17.0 -LocalR1 -RequirePosix
+      - name: Cross-platform parity for 0.17.0 MCU variant
+        shell: pwsh
+        run: ./tests/test-parity.ps1 -BaselineVersion 0.17.0 -Mcu -RequirePosix
 
   posix:
     runs-on: ubuntu-latest

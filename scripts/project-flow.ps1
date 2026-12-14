@@ -4,6 +4,7 @@ $ErrorActionPreference="Stop"
 $script:EngineRoot=Split-Path -Parent $MyInvocation.MyCommand.Path;$script:PluginRoot=Split-Path -Parent $script:EngineRoot
 $script:Utf8NoBom=[Text.UTF8Encoding]::new($false);$script:Utf8Strict=[Text.UTF8Encoding]::new($false,$true);$OutputEncoding=$script:Utf8NoBom;[Console]::OutputEncoding=$script:Utf8NoBom
 $script:ControlRootName=".project-flow";$script:BackupRootName=".project-flow-backup";$script:ManifestRelative=".project-flow/manifest.json";$script:BootstrapStaleSeconds=300
+$script:BaselineVariants0170 = @("baseline-variants/0.17.0-local-r1", "baseline-variants/0.17.0-mcu")
 $script:ValidPolicies=@("seed_once","merge_manual","structured_manual","replace_if_unmodified");$script:ValidRenderModes=@("none","project_name","project_name_json");$script:ValidOwnership=@("plugin","mixed","project");$script:ValidConflictResolution=@("upstream_wins","preserve_markdown_sections","preserve");$script:FlowContext=$null
 function Assert-NoPendingProjectBinding {
     $path = Resolve-TargetPath ".project-flow/project-binding.journal.json" -AllowControl
@@ -227,7 +228,30 @@ function Get-CurrentManagedContract {
     if ($agents.Count -ne 1 -or $agents[0].ownership -cne "mixed" -or $agents[0].conflict_resolution -cne "preserve_markdown_sections" -or (@($agents[0].preserve_sections) -join "`n") -cne "项目事实") { throw "AGENTS contract invalid" }
     return [pscustomobject]@{ Version=$version; Managed=$managed; Entries=$entries; Seen=$seen; Retired=$retired }
 }
-function Get-BaselineContract([string]$Version){if($Version-notmatch'^\d+\.\d+\.\d+$'){throw "Invalid baseline version: $Version"};$p=Resolve-PluginPath "baselines/$Version/managed-files.json" "baseline metadata" -AllowMissingTail;if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw "No supported migration from $Version"};$c=Read-JsonFile $p "baseline metadata";if($c.schema_version-ne1-or$c.kind-cne"managed_files_baseline"-or$c.workflow_version-cne$Version-or$c.files-isnot[Array]-or-not@($c.files).Count){throw "Invalid baseline contract: $Version"};$seen=@{};foreach($e in @($c.files)){Assert-ManagedEntry $e $seen -Baseline;$bp=Resolve-PluginPath "baselines/$Version/$([string]$e.path)" "baseline $([string]$e.path)";if((Get-FileHashNormalized $bp "baseline $([string]$e.path)")-cne[string]$e.content_hash){throw "Baseline content hash mismatch for $([string]$e.path)"}};return [pscustomobject]@{Version=$Version;Entries=@($c.files);Seen=$seen}}
+function Get-BaselineContract([string]$Version, [string]$Directory = "") {
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid baseline version: $Version" }
+    if (-not $Directory) { $Directory = "baselines/$Version" }
+    $path = Resolve-PluginPath "$Directory/managed-files.json" "baseline metadata" -AllowMissingTail
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "No supported migration from $Version" }
+    $contract = Read-JsonFile $path "baseline metadata"
+    if ($contract.schema_version -ne 1 -or $contract.kind -cne "managed_files_baseline" -or $contract.workflow_version -cne $Version -or $contract.files -isnot [Array] -or -not @($contract.files).Count) { throw "Invalid baseline contract: $Version" }
+    $seen = @{}
+    foreach ($entry in @($contract.files)) {
+        Assert-ManagedEntry $entry $seen -Baseline
+        $relative = [string]$entry.path
+        $baselinePath = Resolve-PluginPath "$Directory/$relative" "baseline $relative"
+        if ((Get-FileHashNormalized $baselinePath "baseline $relative") -cne [string]$entry.content_hash) { throw "Baseline content hash mismatch for $relative" }
+    }
+    return [pscustomobject]@{Version=$Version;Entries=@($contract.files);Seen=$seen}
+}
+
+function Get-BaselineVariantContract($Canonical, [string]$Directory) {
+    $variant = Get-BaselineContract $Canonical.Version $Directory
+    $canonicalMetadata = @($Canonical.Entries | Select-Object * -ExcludeProperty content_hash) | ConvertTo-Json -Depth 20 -Compress
+    $variantMetadata = @($variant.Entries | Select-Object * -ExcludeProperty content_hash) | ConvertTo-Json -Depth 20 -Compress
+    if ($canonicalMetadata -cne $variantMetadata) { throw "Baseline variant contract differs from canonical: $Directory" }
+    return $variant
+}
 function Remove-EmptyParents([string]$Path){$current=Split-Path -Parent $Path;while($current-ne$script:FlowContext.TargetRoot-and(Split-Path -Leaf $current)-ne$script:ControlRootName){$item=Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue;if($null-eq$item-or-not$item.PSIsContainer-or(($item.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0)){break};if(@(Get-ChildItem -LiteralPath $current -Force).Count-ne0){break};Remove-Item -LiteralPath $current -Force;$current=Split-Path -Parent $current}}
 
 function Invoke-HubReplacementPrepare([string]$Target,[string]$ProjectId,[string]$OwnerId,[string]$ExpectedHubThreadId,[string]$ExpectedRegistryToken,[string]$NewHubThreadId,[string]$HubTitle,[int]$LeaseSeconds,[switch]$ConfirmedOldHubInactive){if(-not$ConfirmedOldHubInactive){throw "Hub replacement prepare requires explicit confirmed inactive old hub evidence."};Set-FlowContext $Target;$old=Confirm-Identifier $ExpectedHubThreadId "ExpectedHubThreadId";$new=Confirm-Identifier $NewHubThreadId "NewHubThreadId";if($old-ceq$new){throw "Replacement hub must differ from the registered old hub."};$token=Confirm-RegistryToken $ExpectedRegistryToken "ExpectedRegistryToken";$title=Confirm-IdentityValue $HubTitle "HubTitle";$lock=$null;$published=$false;try{$lock=Enter-BootstrapLock $ProjectId -CreateNew;$snapshot=Get-HubSnapshot $ProjectId;if([string]$snapshot.Record.threadId-cne$old-or[string]$snapshot.Token-cne$token){throw "Hub registry changed after authorization; refusing replacement prepare."};$replacement=[ordered]@{expectedHubThreadId=$old;expectedRegistryToken=$token;newHubThreadId=$new;newHubTitle=$title};$record=New-BootstrapLockRecord $ProjectId $OwnerId $new "hub_replacement_prepared" $LeaseSeconds $replacement;Write-BootstrapLockRecord $lock.Handle $record;$published=$true;[Console]::Out.WriteLine(($record|ConvertTo-Json -Depth 10 -Compress))}catch{if(-not$published-and$null-ne$lock){Remove-BootstrapLockFile $lock};throw}finally{if($null-ne$lock){Exit-BootstrapLock $lock}}}
@@ -716,6 +740,7 @@ $introduced = @{}
 $removed = @{}
 $oldEntries = @()
 $oldSeen = @{}
+$baselineDirectory = "baselines/$installedVersion"
 if($installedVersion-ne$newVersion){$baselineContract=Get-BaselineContract $installedVersion;$oldEntries=@($baselineContract.Entries);foreach($oldEntry in $oldEntries){$oldSeen[[string]$oldEntry.path]=$oldEntry};foreach($relative in $seen.Keys){if(-not$oldSeen.ContainsKey($relative)){$introduced[$relative]=$true}};foreach($relative in $oldSeen.Keys){if(-not$seen.ContainsKey($relative)){$removed[$relative]=$oldSeen[$relative]}}}else{$oldEntries=$entries;foreach($entry in $entries){$oldSeen[[string]$entry.path]=$entry}}
 
 $manifestEntries = @{}
@@ -729,6 +754,20 @@ if ($null -ne $manifest) {
     }
     $expectedManifestPaths = @($oldSeen.Keys)
     if ($manifestEntries.Count -ne $expectedManifestPaths.Count) { throw "Manifest managed paths do not match managed-files.json." }
+    if ($installedVersion -ceq "0.17.0" -and $installedVersion -ne $newVersion) {
+        foreach ($variantDirectory in $script:BaselineVariants0170) {
+            $variant = Get-BaselineVariantContract $baselineContract $variantDirectory
+            $variantMatches = $true
+            foreach ($entry in $variant.Entries) {
+                $relative = [string]$entry.path
+                if (-not $manifestEntries.ContainsKey($relative)) { $variantMatches = $false; break }
+                $variantPath = Resolve-PluginPath "$variantDirectory/$relative" "variant baseline $relative"
+                $variantText = Render-Template (Read-NormalizedText $variantPath "variant baseline $relative") ([string]$entry.render) $resolvedProjectName
+                if ([string]$manifestEntries[$relative].baseline_hash -cne (Get-TextHash $variantText)) { $variantMatches = $false; break }
+            }
+            if ($variantMatches) { $baselineDirectory = $variantDirectory }
+        }
+    }
     foreach ($relative in $expectedManifestPaths) {
         if (-not $manifestEntries.ContainsKey($relative)) { throw "Manifest managed paths do not match managed-files.json." }
         $recordedHash = [string]$manifestEntries[$relative].baseline_hash
@@ -739,7 +778,7 @@ if ($null -ne $manifest) {
             throw "Manifest source or policy does not match managed-files.json for $relative"
         }
         if ($installedVersion -ne $newVersion) {
-            $baselinePath = Resolve-PluginPath "baselines/$installedVersion/$relative" "baseline $relative"
+            $baselinePath = Resolve-PluginPath "$baselineDirectory/$relative" "baseline $relative"
             $baselineText = Render-Template (Read-NormalizedText $baselinePath "baseline $relative") ([string]$contractEntry.render) $resolvedProjectName
             if ($recordedHash -cne (Get-TextHash $baselineText)) { throw "Manifest baseline hash does not match the immutable baseline for $relative" }
         }
@@ -762,7 +801,7 @@ foreach ($entry in $entries) {
     } elseif ($introduced.ContainsKey($relative)) {
         $baseText = $null
     } else {
-        $baselinePath = Resolve-PluginPath "baselines/$installedVersion/$relative" "baseline $relative"
+        $baselinePath = Resolve-PluginPath "$baselineDirectory/$relative" "baseline $relative"
         $oldEntry = $oldSeen[$relative]
         $baseText = Render-Template (Read-NormalizedText $baselinePath "baseline $relative") ([string]$oldEntry.render) $resolvedProjectName
     }
@@ -812,7 +851,7 @@ foreach ($relative in @($removed.Keys | Sort-Object)) {
     if ($liveItem -and ($liveItem.PSIsContainer -or (($liveItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0))) {
         throw "Retired target is not a regular file: $relative"
     }
-    $baselinePath = Resolve-PluginPath "baselines/$installedVersion/$relative" "removed-file baseline"
+    $baselinePath = Resolve-PluginPath "$baselineDirectory/$relative" "removed-file baseline"
     $baseText = Render-Template (Read-NormalizedText $baselinePath "removed-file baseline $relative") ([string]$entry.render) $resolvedProjectName
     $baseHash = Get-TextHash $baseText
     $liveText = if ($liveItem) { Read-NormalizedText $live $relative } else { $null }
@@ -1016,19 +1055,60 @@ $entries=@($contract.Entries);Eq @($entries.path) $paths managed-paths;$seen=$co
 
 $historical=[Collections.Generic.HashSet[string]]::new()
 if(-not$Runtime){foreach($dir in Get-ChildItem -LiteralPath(Join-Path $pluginRoot baselines)-Directory){try{$baseline=Get-BaselineContract $dir.Name;foreach($e in $baseline.Entries){[void]$historical.Add([string]$e.path)};$actual=@(Get-ChildItem $dir.FullName -Recurse -File -Force|ForEach-Object{$_.FullName.Substring($dir.FullName.Length+1).Replace([char]92,[char]47)}|Where-Object{$_-ne'managed-files.json'}|Sort-Object);Eq $actual @($baseline.Seen.Keys|Sort-Object) "baseline tree $($dir.Name)"}catch{Fail $_.Exception.Message}};Eq @($retiredPaths|Sort-Object) @($historical|Where-Object{-not$seen.ContainsKey($_)}|Sort-Object) retired-paths}
+if (-not $Runtime) {
+    try {
+        $canonical = Get-BaselineContract "0.17.0"
+        foreach ($variantDirectory in $script:BaselineVariants0170) {
+            $variant = Get-BaselineVariantContract $canonical $variantDirectory
+            $variantRoot = Join-Path $pluginRoot $variantDirectory
+            $actual = @(Get-ChildItem $variantRoot -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($variantRoot.Length + 1).Replace([char]92,[char]47) } | Where-Object { $_ -ne 'managed-files.json' } | Sort-Object)
+            Eq $actual @($variant.Seen.Keys | Sort-Object) "baseline variant tree $variantDirectory"
+        }
+    } catch { Fail $_.Exception.Message }
+}
 
 $wp=Resolve-TargetPath ".agents/workflow.json";$w=if(Test-SafeFile $wp "workflow"){Json $wp workflow}else{Fail "missing workflow";$null}
 if($null-ne$w){
- Eq @($w.PSObject.Properties.Name|Sort-Object) @("bootstrap","documents","execution","paths","planning","project","project_memory","requests","resume","rotation","schema_version","tasks","upgrade") workflow-fields
+ Eq @($w.PSObject.Properties.Name|Sort-Object) @("bootstrap","code_review","documents","execution","paths","planning","project","project_memory","requests","resume","rotation","schema_version","tasks","unit_test_tsv","upgrade") workflow-fields
  Eq @($w.project.PSObject.Properties.Name|Sort-Object) @("name") project-fields
  Eq @($w.paths.PSObject.Properties.Name|Sort-Object) @("project_memory","project_plan","project_state","workflow_protocol") path-fields
  Eq @($w.tasks.PSObject.Properties.Name|Sort-Object) @("blocked_waiting_queued_occupy_slot","creation_omit_fields","hidden_agents_omit_fields","hidden_subagents_may_substitute","hub_occupies_slot","management_failure","max_active","model_policy","request_key","visible_execution_required") task-fields
  Eq @($w.requests.PSObject.Properties.Name|Sort-Object) @("acceptance_archive","acceptance_owner","awaiting_acceptance_occupies_slot","completion_fields","confirmation_fields","execution_task_binding","handoff_boundary","hub_post_handoff","initial_owner","initial_state","post_handoff_owner","rejection_route","request_id_assignment","scope_change_route","states") request-fields
  Eq @($w.execution.PSObject.Properties.Name|Sort-Object) @("different_goal","replacement","same_task_actions","scope_change","serial","supplemental_authorization") execution-fields
+ Eq @($w.unit_test_tsv.PSObject.Properties.Name|Sort-Object) @("automatic_test_execution","columns","format","missing_requirement","ordering","owner","trigger","verification") unit-test-tsv-fields
+ Eq ([string]$w.unit_test_tsv.trigger) "explicit_user_request_for_unit_test_tsv" unit-test-tsv-trigger
+ Eq ([string]$w.unit_test_tsv.owner) "original_execution_task_or_authorized_standalone_task" unit-test-tsv-owner
+ Eq ([string]$w.unit_test_tsv.format) "chat_tsv_code_block" unit-test-tsv-format
+ Eq ([string]$w.unit_test_tsv.ordering) "group_by_test_object_then_test_id" unit-test-tsv-ordering
+ Eq @($w.unit_test_tsv.columns) @("用例编号（Test ID）","用例名称（Test Name）","被测对象（Unit Under Test）","前置条件（Preconditions）","输入与步骤（Inputs / Steps）","预期结果（Expected Result）","关联需求（Requirement ID）") unit-test-tsv-columns
+ Eq ([string]$w.unit_test_tsv.missing_requirement) "empty_preserve_trailing_tab" unit-test-tsv-missing-requirement
+ Eq ([string]$w.unit_test_tsv.verification) "check_seven_columns_unique_ids_and_assertable_expected_results" unit-test-tsv-verification
+ Eq $w.unit_test_tsv.automatic_test_execution $false unit-test-tsv-automatic-test
+ Eq @($w.code_review.PSObject.Properties.Name|Sort-Object) @("acceptance","archive","checkpoint","creation","dimension_statuses","dimensions","fix_owner","freeze","key","max_active_per_request","occupies_slot","owner","repeat","report_fields","reviewer_actions","role","severity","states","trigger","unknown_creation") code-review-fields
+ Eq ([string]$w.code_review.role) "separate_user_visible_read_only_review_chat" code-review-role
+ Eq ([string]$w.code_review.trigger) "explicit_user_request_in_original_execution_after_implementation_and_unit_tests" code-review-trigger
+ Eq ([string]$w.code_review.owner) "original_execution_task" code-review-owner
+ Eq ([bool]$w.code_review.occupies_slot) $true code-review-slot
+ Eq ([int]$w.code_review.max_active_per_request) 1 code-review-limit
+ Eq ([string]$w.code_review.key) "[codex-project-flow:code-review:v1] projectId=<exactProjectId>; hubThreadId=<exactHubThreadId>; requestId=<exactRequestId>; executionThreadId=<exactExecutionThreadId>; generation=<positiveInteger>; round=<positiveInteger>; reviewToken=<exactReviewToken>" code-review-key
+ Eq @($w.code_review.states) @("creating","queued","reviewing","reported","stale","archived") code-review-states
+ Eq @($w.code_review.checkpoint) @("scope","workspace","code_identity","approval_refs","unit_test_evidence") code-review-checkpoint
+ Eq ([string]$w.code_review.creation) "save_intent_cas_then_one_native_create_and_bind_or_recover" code-review-creation
+ Eq ([string]$w.code_review.unknown_creation) "recover_same_intent_never_recreate" code-review-recovery
+ Eq ([string]$w.code_review.freeze) "original_execution_pauses_reviewed_paths_until_terminal_result" code-review-freeze
+ Eq @($w.code_review.dimensions) @("correctness","reliability","maintainability","performance","security","testing") code-review-dimensions
+ Eq @($w.code_review.dimension_statuses) @("pass","issue","unverified","not_applicable") code-review-statuses
+ Eq @($w.code_review.severity) @("P0","P1","P2","P3") code-review-severity
+ Eq @($w.code_review.report_fields) @("title","description","severity","dimension") code-review-report-fields
+ Eq @($w.code_review.reviewer_actions) @("read","inspect","report") code-review-actions
+ Eq ([string]$w.code_review.fix_owner) "original_execution_task" code-review-fix-owner
+ Eq ([string]$w.code_review.repeat) "new_round_on_explicit_user_request_after_new_checkpoint" code-review-repeat
+ Eq ([string]$w.code_review.archive) "review_report_preserved_then_explicit_user_request_exact_review_chat" code-review-archive
+ Eq ([string]$w.code_review.acceptance) "original_execution_explicit_user_acceptance_only" code-review-acceptance
  Eq @($w.documents.PSObject.Properties.Name|Sort-Object) @("body_structures","default_extension","first_heading","heading_progression","standalone_cover","validation_scope") document-fields
  Eq @($w.project_memory.PSObject.Properties.Name|Sort-Object) @("historical_verification","plan_changes","plan_sections","progress","routine_sync","save_triggers","startup_read","state_content","step_completion","step_format","write_failure") project-memory-fields
  Eq @($w.planning.PSObject.Properties.Name|Sort-Object) @("automatic_on_bootstrap","continuation_key","continuation_request_id","creation","interview","interview_completion","interview_memory","interview_rules","key","plan_initial_status","registry_path","role","unknown_creation","upgrade") planning-fields
- Eq @($w.bootstrap.PSObject.Properties.Name|Sort-Object) @("claim_title","existing_lock","fast_path","hub_replacement","lock_acquire","lock_inspect","lock_path","lock_release","lock_schema","recovery_path","registry_path","registry_schema","stale_after_seconds","stale_recovery","title_identity","unarchive") bootstrap-fields
+ Eq @($w.bootstrap.PSObject.Properties.Name|Sort-Object) @("archived_hub","claim_title","existing_lock","fast_path","hub_replacement","lock_acquire","lock_inspect","lock_path","lock_release","lock_schema","planning_discovery","recovery_path","registry_path","registry_schema","stale_after_seconds","stale_recovery","title_identity","unarchive") bootstrap-fields
  Eq @($w.bootstrap.hub_replacement.PSObject.Properties.Name|Sort-Object) @("authorization","commit_command","key","new_hub_state","old_hub_state","ordinary_task_create","post_cas_authority","pre_cas_authority","prepare_command","recovery","registry_token","retirement_order","third_hub") hub-replacement-fields
  $resumeExpected = @'
 {
@@ -1175,10 +1255,12 @@ if($null-ne$w){
  Eq ([int]$w.bootstrap.registry_schema) 1 bootstrap-registry-schema
  Eq ([int]$w.bootstrap.lock_schema) 2 bootstrap-lock-schema
  Eq ([int]$w.bootstrap.stale_after_seconds) 300 bootstrap-stale-after
- Eq ([string]$w.bootstrap.fast_path) "registry_targeted_read" bootstrap-fast-path
- Eq ([string]$w.bootstrap.recovery_path) "exhaustive_metadata_on_exception" bootstrap-recovery-path
+ Eq ([string]$w.bootstrap.fast_path) "registry_targeted_read_then_best_effort_visible_candidates_when_absent" bootstrap-fast-path
+ Eq ([string]$w.bootstrap.recovery_path) "exhaustive_metadata_only_for_unresolved_identity" bootstrap-recovery-path
  Eq ([string]$w.bootstrap.title_identity) "saved_project_binding_plus_mutation_thread" bootstrap-title-identity
- Eq ([string]$w.bootstrap.unarchive) "only_when_explicitly_archived" bootstrap-unarchive
+ Eq ([string]$w.bootstrap.unarchive) "never_unarchive_hub" bootstrap-unarchive
+ Eq ([string]$w.bootstrap.archived_hub) "exact_native_archive_then_owner_token_cas_without_old_chat_mutation" bootstrap-archived-hub
+ Eq ([string]$w.bootstrap.planning_discovery) "complete_same_host_paged_history_pinned_and_archived_or_stop" bootstrap-planning-discovery
  Eq ([string]$w.bootstrap.lock_acquire) "atomic_create_new" bootstrap-lock-acquire
  Eq ([string]$w.bootstrap.lock_inspect) "validated_read_only" bootstrap-lock-inspect
  Eq ([string]$w.bootstrap.existing_lock) "inspect_then_recover_or_stop" bootstrap-existing-lock
@@ -1235,7 +1317,7 @@ if($null-ne$w){
 
 if(-not$Runtime){
  $skillFiles=@(Get-ChildItem -LiteralPath(Join-Path $pluginRoot skills)-Recurse -File|ForEach-Object{$_.FullName.Substring((Join-Path $pluginRoot skills).Length+1).Replace([char]92,[char]47)}|Sort-Object)
- $expectedSkills=@("bootstrap-project-flow/SKILL.md","bootstrap-project-flow/agents/openai.yaml","bootstrap-project-flow/references/native-tools.md","drawio-review/SKILL.md","drawio-review/agents/openai.yaml","guided-coding/SKILL.md","guided-coding/agents/openai.yaml","guided-coding/references/code-structure-template.md","grilling/SKILL.md","grilling/agents/openai.yaml","grill-me/SKILL.md","grill-me/agents/openai.yaml","upgrade-project-flow/SKILL.md","upgrade-project-flow/agents/openai.yaml","upgrade-project-flow/references/coordination.md","upgrade-project-flow/references/file-transaction.md","upgrade-project-flow/references/hub-refresh.md","upgrade-project-flow/references/resume-check.md")|Sort-Object
+ $expectedSkills=@("bootstrap-project-flow/SKILL.md","bootstrap-project-flow/agents/openai.yaml","bootstrap-project-flow/references/native-tools.md","code-review/SKILL.md","code-review/agents/openai.yaml","drawio-review/SKILL.md","drawio-review/agents/openai.yaml","guided-coding/SKILL.md","guided-coding/agents/openai.yaml","guided-coding/references/code-structure-template.md","grilling/SKILL.md","grilling/agents/openai.yaml","grill-me/SKILL.md","grill-me/agents/openai.yaml","unit-test-tsv/SKILL.md","unit-test-tsv/agents/openai.yaml","upgrade-project-flow/SKILL.md","upgrade-project-flow/agents/openai.yaml","upgrade-project-flow/references/coordination.md","upgrade-project-flow/references/file-transaction.md","upgrade-project-flow/references/hub-refresh.md","upgrade-project-flow/references/resume-check.md")|Sort-Object
  Eq $skillFiles $expectedSkills skill-files
  Eq ([string]$plugin.skills) "./skills/" plugin-skills
  Eq ([string]$plugin.hooks) "./hooks/hooks.json" plugin-hooks
@@ -1255,7 +1337,7 @@ if(-not$Runtime){
   [void](Resolve-PluginPath "hooks/resume.py" "plugin recovery hook")
   if(-not(Test-Path -LiteralPath(Join-Path $pluginRoot "hooks/resume.py") -PathType Leaf)){Fail "plugin recovery hook missing"}
  } catch {Fail $_.Exception.Message}
- foreach($skillName in @("grilling","grill-me","drawio-review","guided-coding")){try{
+ foreach($skillName in @("grilling","grill-me","drawio-review","guided-coding","code-review","unit-test-tsv")){try{
   $skill=Text (Resolve-PluginPath "skills/$skillName/SKILL.md" "bundled Skill")
   $frontmatter=[regex]::Match($skill,'\A---\n(.*?)\n---(?:\n|\z)',[Text.RegularExpressions.RegexOptions]::Singleline)
   if(-not$frontmatter.Success){Fail "$skillName Skill requires YAML frontmatter"}else{
@@ -1276,7 +1358,7 @@ foreach($e in $entries){try{$live=Resolve-TargetPath ([string]$e.path);if(-not(T
 foreach($r in $retiredPaths){try{$retired=Resolve-TargetPath ([string]$r);if(Test-Path -LiteralPath $retired){Fail "retired file remains $r"}}catch{Fail $_.Exception.Message}}
 
 # Upstream grilling/grill-me have no headings; keep their bytes and validate metadata above.
-if(-not$Runtime){foreach($relative in @("README.md","docs/TEST_CASES.md","templates/PROJECT_PLAN.md","templates/PROJECT_STATE.md","skills/bootstrap-project-flow/SKILL.md","skills/bootstrap-project-flow/references/native-tools.md","skills/drawio-review/SKILL.md","skills/guided-coding/SKILL.md","skills/guided-coding/references/code-structure-template.md","skills/upgrade-project-flow/SKILL.md","skills/upgrade-project-flow/references/coordination.md","skills/upgrade-project-flow/references/file-transaction.md")){try{Markdown (Resolve-PluginPath $relative "delivery Markdown") $relative}catch{Fail $_.Exception.Message}}}
+if(-not$Runtime){foreach($relative in @("README.md","docs/TEST_CASES.md","templates/PROJECT_PLAN.md","templates/PROJECT_STATE.md","skills/bootstrap-project-flow/SKILL.md","skills/bootstrap-project-flow/references/native-tools.md","skills/unit-test-tsv/SKILL.md", "skills/code-review/SKILL.md", "skills/drawio-review/SKILL.md","skills/guided-coding/SKILL.md","skills/guided-coding/references/code-structure-template.md","skills/upgrade-project-flow/SKILL.md","skills/upgrade-project-flow/references/coordination.md","skills/upgrade-project-flow/references/file-transaction.md")){try{Markdown (Resolve-PluginPath $relative "delivery Markdown") $relative}catch{Fail $_.Exception.Message}}}
 
 $mp=Resolve-TargetPath ".project-flow/manifest.json" -AllowControl
 if(Test-SafeFile $mp "manifest"){$mi=Json $mp manifest;if($null-ne$mi){Eq([int]$mi.schema_version)1 manifest-schema;Eq([string]$mi.workflow_version)$version manifest-version;Eq @($mi.files.path)$paths manifest-paths;$name=[string]$mi.project_name;if([string]::IsNullOrWhiteSpace($name)-or$name-eq"<PROJECT_NAME>"){Fail "bad project name"};foreach($e in $entries){$r=@($mi.files|Where-Object path -ceq $e.path);if($r.Count-ne1){continue};if($r[0].source-cne$e.source-or$r[0].policy-cne$e.policy){Fail "manifest metadata $($e.path)"};$expected=Hash(Render(Text(Join-Path $pluginRoot([string]$e.source)))([string]$e.render)$name);if($r[0].baseline_hash-cne$expected){Fail "manifest hash $($e.path)"}}}}

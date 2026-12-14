@@ -2,7 +2,7 @@
 
 ## Discover before declaring a capability missing
 
-Run this preflight before Bootstrap identity checks, locks, project writes, titles, planning intents, or task creation. Upgrade and recovery use the same preflight before their corresponding actions. Tool discovery is read-only and does not authorize any mutation.
+Run this preflight before Bootstrap identity checks, locks, project writes, titles, planning intents, or task creation. Upgrade, recovery, and independent code review use the same preflight before their corresponding actions. Tool discovery is read-only and does not authorize any mutation.
 
 Names such as `list_projects` and `create_thread` in this workflow denote capabilities, not necessarily top-level callable names. Desktop tools can be deferred and namespaced (for example `mcp__codex_app__list_projects`). The initial visible tool list is not a complete inventory when the runtime offers discovery. Windows does not change this rule.
 
@@ -45,6 +45,12 @@ Use the invoking task's trusted saved-project root and host context. If the cont
 On Windows compare resolved canonical paths using Windows path rules, including separator and case normalization; do not compare only display names or path prefixes. This is comparison, not permission to rename paths. A working subdirectory or a similarly named project does not establish a different saved root. If the invoking saved-project root itself cannot be established, report that exact identity gap.
 
 Never use local session databases, authentication files, private app endpoints, a separately launched CLI session or UI clicks to forge the current chat identity or bypass native tools. Do not create project IDs, edit hub/planning registries manually, weaken lock ownership or skip slot/barrier evidence when tools are truly unavailable.
+
+## Bootstrap discovery scopes
+
+- **Visible hub candidates**: only when registry is truly absent and there is no outstanding claim, inspect successful recent ordinary and pinned metadata. A full ordinary page is usable as a bounded search; it is not exhaustive. Never select by display name or title alone, treat a permission/backend failure as no results, or accept contradictory identity.
+- **Complete metadata**: for a planning-creation gate or unresolved claim recovery, begin with native recent listing, limit at most 50. Preserve its complete pinned collection. For ordinary threads below the requested limit, recent results suffice only when the tool contract proves completeness for the target host/source and no unavailable collection is reported. At the limit, or when the ordinary recent surface cannot prove host coverage, use the documented native history mode restricted to the target host and Codex source, non-archived. Follow each returned cursor until a valid last page reports no next cursor. Independently exhaust the native archived listing for that same host. Read schemas first; do not send history arguments to hosts that do not advertise them.
+- Merge recent, pinned, non-archived history and archive metadata by exact host and chat ID, then scope to the exact saved project. Reconcile contradictory membership or missing binding only for plausible same-project candidates by exact native read, not by title or path alone. Keep archived evidence distinct from active membership; recheck material changes before creation. If a page fails, cursor repeats, completeness is unproven, or a potentially relevant row remains ambiguous, stop the affected complete gate. No history support means no promotion of a truncated page to complete. Read message history only for affected identity/upgrade candidates, including the exact code-review key when present. Count an unresolved review intent or unarchived review as an occupied slot, deduplicated by its recorded identity/token.
 
 ## Report evidence and recovery
 

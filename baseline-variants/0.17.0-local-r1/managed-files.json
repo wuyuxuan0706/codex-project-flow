@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "workflow_version": "0.17.0",
+  "retired_paths": [],
+  "files": [
+    {
+      "path": "AGENTS.md",
+      "source": "AGENTS.md",
+      "policy": "merge_manual",
+      "render": "project_name",
+      "ownership": "mixed",
+      "conflict_resolution": "preserve_markdown_sections",
+      "preserve_sections": [
+        "项目事实"
+      ],
+      "content_hash": "sha256:cebb4830a02aa90f7c79965d5bd81c5ba9635a5c27eb8804baf15ea8b470e47f"
+    },
+    {
+      "path": ".agents/workflow.json",
+      "source": ".agents/workflow.json",
+      "policy": "structured_manual",
+      "render": "project_name_json",
+      "ownership": "plugin",
+      "conflict_resolution": "upstream_wins",
+      "content_hash": "sha256:62e5322c6bd7c730655b348a94e307659456960896bf2afc0807438b66ee67e2"
+    },
+    {
+      "path": ".agents/WORKFLOW_PROTOCOL.md",
+      "source": ".agents/WORKFLOW_PROTOCOL.md",
+      "policy": "replace_if_unmodified",
+      "render": "project_name",
+      "ownership": "plugin",
+      "conflict_resolution": "upstream_wins",
+      "content_hash": "sha256:264a9b78d80e491f4d2287cf42ccf25f48ce1d849eb232748d0a42b0852e899b"
+    },
+    {
+      "path": ".agents/skills/project-workflow-manager/SKILL.md",
+      "source": ".agents/skills/project-workflow-manager/SKILL.md",
+      "policy": "replace_if_unmodified",
+      "render": "project_name",
+      "ownership": "plugin",
+      "conflict_resolution": "upstream_wins",
+      "content_hash": "sha256:7b97922c67c1f63001c99d669108df048f54e772bebf9f6eb8060fca4e061ed6"
+    },
+    {
+      "path": ".agents/skills/project-workflow-manager/agents/openai.yaml",
+      "source": ".agents/skills/project-workflow-manager/agents/openai.yaml",
+      "policy": "replace_if_unmodified",
+      "render": "project_name",
+      "ownership": "plugin",
+      "conflict_resolution": "upstream_wins",
+      "content_hash": "sha256:624e0679a6a6d91906dd8fff22e0aa59280fab1064e0c5f36918ea905997ff75"
+    },
+    {
+      "path": "docs/PROJECT_STATE.md",
+      "source": "templates/PROJECT_STATE.md",
+      "policy": "seed_once",
+      "render": "project_name",
+      "ownership": "project",
+      "conflict_resolution": "preserve",
+      "content_hash": "sha256:9b374af86435e9d5bb1fe0b6c05c2aba4fa819f2f4fe4aabc0440819d2026a36"
+    },
+    {
+      "path": "docs/PROJECT_PLAN.md",
+      "source": "templates/PROJECT_PLAN.md",
+      "policy": "seed_once",
+      "render": "project_name",
+      "ownership": "project",
+      "conflict_resolution": "preserve",
+      "content_hash": "sha256:41678e9d21d75e052ce1f5cb0bf4abaf62e2ff16ce9b68ab0d7f8924c80b9b35"
+    },
+    {
+      "path": ".agents/skills/project-workflow-manager/scripts/project-memory.py",
+      "source": ".agents/skills/project-workflow-manager/scripts/project-memory.py",
+      "policy": "replace_if_unmodified",
+      "render": "none",
+      "ownership": "plugin",
+      "conflict_resolution": "upstream_wins",
+      "content_hash": "sha256:930593e400df24848f7dcc1150cb6599dc03ebc050e736922b9dd236dc8a6f8e"
+    }
+  ],
+  "kind": "managed_files_baseline"
+}

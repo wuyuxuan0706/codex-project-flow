@@ -89,6 +89,8 @@ try{
  & $engine validate -Target $clean 2>$null;$ok=$?;Assert (-not $ok) "validator accepted an invalid visible task limit";WriteUtf8 $wp $original
  $cleanManifest=Join-Path $clean .project-flow/manifest.json;$savedManifest=Join-Path $temp clean-manifest.json;Move-Item -LiteralPath $cleanManifest -Destination $savedManifest
  $contractCases=@(
+  [pscustomobject]@{Name="Bootstrap archived-hub policy";Expected="bootstrap-unarchive";Mutate={param($v)$v.bootstrap.unarchive="unarchive_existing_hub"}},
+  [pscustomobject]@{Name="Bootstrap planning page policy";Expected="bootstrap-planning-discovery";Mutate={param($v)$v.bootstrap.planning_discovery="accept_first_page"}},
   [pscustomobject]@{Name="transaction role";Expected="transaction-task-role";Mutate={param($v)$v.upgrade.transaction_task_role="coordinator_only"}},
   [pscustomobject]@{Name="upgrade post-handoff owner";Expected="upgrade-post-handoff-owner";Mutate={param($v)$v.upgrade.post_handoff_owner="hub"}},
   [pscustomobject]@{Name="upgrade barrier owner";Expected="upgrade-barrier-owner";Mutate={param($v)$v.upgrade.barrier_owner="hub"}},
@@ -141,7 +143,7 @@ try{
  & $engine install -Target $failedInstall -ProjectName FailedInstall 2>$null;$ok=$?;Assert(-not $ok)"post-manifest validation failure unexpectedly succeeded";Assert(-not(Test-Path(Join-Path $failedInstall ".project-flow/manifest.json")))"failed install left manifest"
  foreach($path in @($currentPaths|Where-Object{$_-cne'.agents/workflow.json'})){Assert(-not(Test-Path(Join-Path $failedInstall $path)))"failed install left managed file $path"};Assert((Text $invalidWorkflow)-ceq"{}")"failed install changed preexisting invalid workflow"
  $versions=@(Get-ChildItem -LiteralPath (Join-Path $repo baselines) -Directory|Where-Object{$_.Name-match'^\d+\.\d+\.\d+$'}|Sort-Object{[version]$_.Name}|ForEach-Object Name)
- Assert(($versions-join',')-ceq'0.8.3,0.9.0,0.9.1,0.10.0,0.11.0,0.12.0,0.13.0,0.14.0,0.14.1,0.14.2,0.14.3,0.14.4,0.15.0,0.16.0')"unexpected retained baselines"
+ Assert(($versions-join',')-ceq'0.8.3,0.9.0,0.9.1,0.10.0,0.11.0,0.12.0,0.13.0,0.14.0,0.14.1,0.14.2,0.14.3,0.14.4,0.15.0,0.16.0,0.17.0,0.18.0')"unexpected retained baselines"
  foreach($version in $versions){
   $f=New-Fixture $version ("plan-"+$version.Replace(".","-"));$plan=& $engine plan -Target $f *>&1|Out-String
   $ok=$?;Assert $ok "$version plan";Assert($plan.Contains("UPGRADE $version -> $currentVersion"))"$version target"
@@ -193,7 +195,7 @@ try{
  & $engine rollback -Target $upgrade -Rollback $txn;$ok=$?;Assert $ok "rollback"
  $restored=TreeHashes $upgrade;Assert(SameMap $before $restored)"rollback tree mismatch"
  & $engine rollback -Target $upgrade -Rollback $txn;$ok=$?;Assert $ok "idempotent rollback";$restoredAgain=TreeHashes $upgrade;Assert(SameMap $restored $restoredAgain)"idempotent rollback changed tree"
-foreach($patchVersion in @("0.8.3","0.9.0","0.9.1","0.10.0","0.11.0","0.12.0","0.13.0","0.14.0","0.14.1","0.14.2","0.14.3","0.14.4","0.15.0","0.16.0")){
+foreach($patchVersion in @("0.8.3","0.9.0","0.9.1","0.10.0","0.11.0","0.12.0","0.13.0","0.14.0","0.14.1","0.14.2","0.14.3","0.14.4","0.15.0","0.16.0","0.17.0","0.18.0")){
  $patchFixture=New-Fixture $patchVersion ("patch-upgrade-"+$patchVersion.Replace(".","-"))
  WriteUtf8 (Join-Path $patchFixture "docs/PROJECT_PLAN.md") "# Custom plan`n`n## 目标`n`n保留计划。`n`n## 总体进度`n`n0%`n`n## 任务步骤`n`n- [ ] S01 | 保留`n"
  WriteUtf8 (Join-Path $patchFixture "docs/PROJECT_STATE.md") "# Custom state`n`n## 当前目标`n`n保留状态。`n"

@@ -1,7 +1,7 @@
 {
   "name": "codex-project-flow",
-  "version": "0.17.0",
-  "description": "Install and safely upgrade a schema-13 Codex workflow with preserved project memory and task identity, a renewed hub, and read-only recovery hooks.",
+  "version": "0.19.0",
+  "description": "Install and safely upgrade a schema-13 Codex workflow with preserved project memory, task identity, read-only recovery hooks, and manual independent code review.",
   "author": {
     "name": "codex-project-flow contributors"
   },

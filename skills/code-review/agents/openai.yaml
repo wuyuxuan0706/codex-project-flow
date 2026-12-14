@@ -1,0 +1,3 @@
+interface:
+  display_name: "独立代码审查"
+  short_description: "手动启动独立只读代码审查，按六个维度报告问题及修复建议"

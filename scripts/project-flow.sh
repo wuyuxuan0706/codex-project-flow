@@ -36,6 +36,7 @@ COMMAND = sys.argv[2]
 ARGV = sys.argv[3:]
 CONTROL = ".project-flow"
 MANIFEST_REL = ".project-flow/manifest.json"
+BASELINE_VARIANTS_0170 = ("baseline-variants/0.17.0-local-r1", "baseline-variants/0.17.0-mcu")
 BACKUP_ROOT_NAME = ".project-flow-backup"
 BOOTSTRAP_STALE_SECONDS = 300
 VALID_POLICIES = {"seed_once", "merge_manual", "structured_manual", "replace_if_unmodified"}
@@ -823,9 +824,10 @@ def checked_entries(raw_entries, label, current=False):
     return entries
 
 
-def baseline_contract(version):
+def baseline_contract(version, directory=None):
     reject_control(version, "Workflow version")
-    path = plugin_input("baselines/" + version + "/managed-files.json", "baseline managed-files metadata", allow_missing=True)
+    directory = directory or "baselines/" + version
+    path = plugin_input(directory + "/managed-files.json", "baseline managed-files metadata", allow_missing=True)
     if not path.is_file():
         fail("No supported migration from " + version)
     data = load_json(path, "baseline managed-files metadata")
@@ -835,9 +837,18 @@ def baseline_contract(version):
     for item in entries:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(item.get("content_hash", ""))):
             fail("Baseline metadata hash is invalid for " + item["path"])
-        path = plugin_input("baselines/" + version + "/" + item["path"], "baseline " + item["path"])
+        path = plugin_input(directory + "/" + item["path"], "baseline " + item["path"])
         if digest_file(path, "baseline " + item["path"]) != item["content_hash"]:
             fail("Baseline content hash mismatch for " + item["path"])
+    return entries
+
+
+def baseline_variant_contract(version, directory, canonical_entries):
+    entries = baseline_contract(version, directory)
+    canonical_metadata = [{k: v for k, v in entry.items() if k != "content_hash"} for entry in canonical_entries]
+    variant_metadata = [{k: v for k, v in entry.items() if k != "content_hash"} for entry in entries]
+    if variant_metadata != canonical_metadata:
+        fail("Baseline variant contract differs from canonical: " + directory)
     return entries
 
 
@@ -936,14 +947,54 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
                 fail("Baseline tree does not match metadata: " + directory.name, 1)
         if historical - set(expected_paths) != retired_paths:
             fail("retired_paths does not match immutable baselines", 1)
+        canonical_entries = baseline_contract("0.17.0")
+        for variant in BASELINE_VARIANTS_0170:
+            variant_entries = baseline_variant_contract("0.17.0", variant, canonical_entries)
+            variant_root = PLUGIN_ROOT / variant
+            actual = {p.relative_to(variant_root).as_posix() for p in variant_root.rglob("*") if p.is_file()} - {"managed-files.json"}
+            if actual != {entry["path"] for entry in variant_entries}:
+                fail("Baseline variant tree does not match metadata: " + variant, 1)
 
     workflow_path = target.path(".agents/workflow.json")
     workflow = load_json(workflow_path, ".agents/workflow.json")
-    if set(workflow) != {"schema_version", "project", "paths", "tasks", "requests", "execution", "documents", "project_memory", "planning", "bootstrap", "rotation", "resume", "upgrade"}:
+    if set(workflow) != {"schema_version", "project", "paths", "tasks", "requests", "execution", "code_review", "unit_test_tsv", "documents", "project_memory", "planning", "bootstrap", "rotation", "resume", "upgrade"}:
         fail("workflow fields are invalid", 1)
     resume_expected = {'registry_path': '.project-flow/resume.json', 'registry_schema': 1, 'registration_owner': 'same_upgrade_task_after_verified_apply_refresh_and_barrier_release', 'candidate_identity': 'exact_same_project_native_original_request_and_saved_checkpoint', 'candidate_states': ['paused_archived', 'waiting'], 'exclude': ['accepted_completed', 'superseded_predecessor', 'unresolved_identity'], 'helper_commands': ['resume-read', 'resume-register', 'resume-verify'], 'target_version': 'actual_deployed_manifest_not_fixed_version', 'existing_task': 'preserve_thread_request_generation_scope_and_approval_references', 'automatic_wake': False, 'hooks': ['SessionStart', 'UserPromptSubmit'], 'session_sources': ['startup', 'resume', 'compact', 'fork'], 'hook_effect': 'read_only_static_instruction_not_identity_or_approval_verification', 'hook_trust': 'host_review_current_definition_and_script_no_bypass', 'checks': ['identity', 'workspace', 'barrier', 'capacity', 'approval'], 'approval_states': ['valid', 'review_required', 'not_applicable'], 'completion': 'separate_file_deployment_hook_trigger_and_caller_verified_recovery_evidence', 'rollback': 'restored_contract_stale_version_or_fingerprint_never_verified', 'rules': 'skills/upgrade-project-flow/references/resume-check.md'}
     if workflow.get("resume") != resume_expected:
         fail("workflow recovery contract is invalid", 1)
+    if workflow.get("unit_test_tsv") != {
+        "trigger": "explicit_user_request_for_unit_test_tsv",
+        "owner": "original_execution_task_or_authorized_standalone_task",
+        "format": "chat_tsv_code_block",
+        "ordering": "group_by_test_object_then_test_id",
+        "columns": ["用例编号（Test ID）", "用例名称（Test Name）", "被测对象（Unit Under Test）", "前置条件（Preconditions）", "输入与步骤（Inputs / Steps）", "预期结果（Expected Result）", "关联需求（Requirement ID）"],
+        "missing_requirement": "empty_preserve_trailing_tab",
+        "verification": "check_seven_columns_unique_ids_and_assertable_expected_results",
+        "automatic_test_execution": False,
+    }:
+        fail("workflow unit test TSV contract is invalid", 1)
+    review = workflow.get("code_review")
+    if not isinstance(review, dict) or review != {
+        "role": "separate_user_visible_read_only_review_chat",
+        "trigger": "explicit_user_request_in_original_execution_after_implementation_and_unit_tests",
+        "owner": "original_execution_task", "occupies_slot": True, "max_active_per_request": 1,
+        "key": "[codex-project-flow:code-review:v1] projectId=<exactProjectId>; hubThreadId=<exactHubThreadId>; requestId=<exactRequestId>; executionThreadId=<exactExecutionThreadId>; generation=<positiveInteger>; round=<positiveInteger>; reviewToken=<exactReviewToken>",
+        "states": ["creating", "queued", "reviewing", "reported", "stale", "archived"],
+        "checkpoint": ["scope", "workspace", "code_identity", "approval_refs", "unit_test_evidence"],
+        "creation": "save_intent_cas_then_one_native_create_and_bind_or_recover",
+        "unknown_creation": "recover_same_intent_never_recreate",
+        "freeze": "original_execution_pauses_reviewed_paths_until_terminal_result",
+        "dimensions": ["correctness", "reliability", "maintainability", "performance", "security", "testing"],
+        "dimension_statuses": ["pass", "issue", "unverified", "not_applicable"],
+        "severity": ["P0", "P1", "P2", "P3"],
+        "report_fields": ["title", "description", "severity", "dimension"],
+        "reviewer_actions": ["read", "inspect", "report"],
+        "fix_owner": "original_execution_task",
+        "repeat": "new_round_on_explicit_user_request_after_new_checkpoint",
+        "archive": "review_report_preserved_then_explicit_user_request_exact_review_chat",
+        "acceptance": "original_execution_explicit_user_acceptance_only",
+    }:
+        fail("workflow code review contract is invalid", 1)
     project = workflow.get("project")
     if not isinstance(project, dict) or set(project) != {"name"}:
         fail("project fields are invalid", 1)
@@ -961,7 +1012,7 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
         "documents": {"default_extension", "standalone_cover", "first_heading", "heading_progression", "body_structures", "validation_scope"},
         "project_memory": {"startup_read", "plan_sections", "step_format", "step_completion", "progress", "plan_changes", "state_content", "save_triggers", "routine_sync", "write_failure", "historical_verification"},
         "planning": {"role", "automatic_on_bootstrap", "registry_path", "creation", "unknown_creation", "plan_initial_status", "interview", "interview_rules", "interview_memory", "interview_completion", "continuation_request_id", "continuation_key", "upgrade", "key"},
-        "bootstrap": {"registry_path", "lock_path", "registry_schema", "lock_schema", "stale_after_seconds", "fast_path", "recovery_path", "title_identity", "unarchive", "lock_acquire", "lock_inspect", "existing_lock", "lock_release", "stale_recovery", "claim_title", "hub_replacement"},
+        "bootstrap": {"registry_path", "lock_path", "registry_schema", "lock_schema", "stale_after_seconds", "fast_path", "recovery_path", "title_identity", "unarchive", "archived_hub", "planning_discovery", "lock_acquire", "lock_inspect", "existing_lock", "lock_release", "stale_recovery", "claim_title", "hub_replacement"},
         "rotation": {"mode", "context_threshold", "ambiguous_archive", "pause", "continue", "next_step", "ui_archive_hook", "successor_gate", "capacity", "key"},
         "upgrade": {"protocol", "transaction_task_role", "post_handoff_owner", "barrier_owner", "request_key", "discovery", "zero_active_fast_path", "reconcile", "barrier", "coordinator_claim", "transaction_key", "observe", "attempt_deadline_seconds", "hub_refresh"},
     }
@@ -1067,10 +1118,12 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
         (workflow.get("bootstrap", {}).get("registry_schema"), 1, "bootstrap registry schema"),
         (workflow.get("bootstrap", {}).get("lock_schema"), 2, "bootstrap lock schema"),
         (workflow.get("bootstrap", {}).get("stale_after_seconds"), 300, "bootstrap stale threshold"),
-        (workflow.get("bootstrap", {}).get("fast_path"), "registry_targeted_read", "bootstrap fast path"),
-        (workflow.get("bootstrap", {}).get("recovery_path"), "exhaustive_metadata_on_exception", "bootstrap recovery path"),
+        (workflow.get("bootstrap", {}).get("fast_path"), "registry_targeted_read_then_best_effort_visible_candidates_when_absent", "bootstrap fast path"),
+        (workflow.get("bootstrap", {}).get("recovery_path"), "exhaustive_metadata_only_for_unresolved_identity", "bootstrap recovery path"),
         (workflow.get("bootstrap", {}).get("title_identity"), "saved_project_binding_plus_mutation_thread", "bootstrap title identity"),
-        (workflow.get("bootstrap", {}).get("unarchive"), "only_when_explicitly_archived", "bootstrap unarchive rule"),
+        (workflow.get("bootstrap", {}).get("unarchive"), "never_unarchive_hub", "bootstrap unarchive rule"),
+        (workflow.get("bootstrap", {}).get("archived_hub"), "exact_native_archive_then_owner_token_cas_without_old_chat_mutation", "bootstrap archived hub"),
+        (workflow.get("bootstrap", {}).get("planning_discovery"), "complete_same_host_paged_history_pinned_and_archived_or_stop", "bootstrap planning discovery"),
         (workflow.get("bootstrap", {}).get("lock_acquire"), "atomic_create_new", "bootstrap lock acquire"),
         (workflow.get("bootstrap", {}).get("lock_inspect"), "validated_read_only", "bootstrap lock inspect"),
         (workflow.get("bootstrap", {}).get("existing_lock"), "inspect_then_recover_or_stop", "bootstrap existing lock routing"),
@@ -1132,6 +1185,8 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
             "bootstrap-project-flow/SKILL.md",
             "bootstrap-project-flow/agents/openai.yaml",
             "bootstrap-project-flow/references/native-tools.md",
+            "code-review/SKILL.md",
+            "code-review/agents/openai.yaml",
             "drawio-review/SKILL.md",
             "drawio-review/agents/openai.yaml",
             "guided-coding/SKILL.md",
@@ -1141,6 +1196,8 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
             "grilling/agents/openai.yaml",
             "grill-me/SKILL.md",
             "grill-me/agents/openai.yaml",
+            "unit-test-tsv/SKILL.md",
+            "unit-test-tsv/agents/openai.yaml",
             "upgrade-project-flow/SKILL.md",
             "upgrade-project-flow/agents/openai.yaml",
             "upgrade-project-flow/references/coordination.md",
@@ -1150,7 +1207,7 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
         ])
         actual_skills = sorted(path.relative_to(PLUGIN_ROOT / "skills").as_posix() for path in (PLUGIN_ROOT / "skills").rglob("*") if path.is_file())
         if actual_skills != expected_skills:
-            fail("Plugin must contain exactly the eighteen expected Skill files (including the code-structure template and native-tools reference)", 1)
+            fail("Plugin must contain exactly the twenty-two expected Skill files (including unit test TSV, code review, the code-structure template and native-tools reference)", 1)
         if plugin.get("skills") != "./skills/":
             fail("Plugin skills must expose ./skills/", 1)
         if plugin.get("hooks") != "./hooks/hooks.json":
@@ -1173,7 +1230,7 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
             if handler.get("async", False):
                 fail("Plugin recovery hooks must run synchronously", 1)
         plugin_input("hooks/resume.py", "plugin recovery hook")
-        for skill_name in ("grilling", "grill-me", "drawio-review", "guided-coding"):
+        for skill_name in ("grilling", "grill-me", "drawio-review", "guided-coding", "code-review", "unit-test-tsv"):
             skill = read_text(plugin_input("skills/" + skill_name + "/SKILL.md", "bundled Skill"))
             frontmatter = re.match(r"\A---\n(.*?)\n---(?:\n|\Z)", skill, re.DOTALL)
             if not frontmatter:
@@ -1205,7 +1262,7 @@ def validate_installation(target, allow_placeholders=False, quiet=False, runtime
     if not runtime:
         # Upstream grilling/grill-me have no headings: preserve their bytes and
         # validate their discovery metadata above instead of imposing our layout.
-        for relative in ("README.md", "docs/TEST_CASES.md", "templates/PROJECT_PLAN.md", "templates/PROJECT_STATE.md", "skills/bootstrap-project-flow/SKILL.md", "skills/bootstrap-project-flow/references/native-tools.md", "skills/drawio-review/SKILL.md", "skills/guided-coding/SKILL.md", "skills/guided-coding/references/code-structure-template.md", "skills/upgrade-project-flow/SKILL.md", "skills/upgrade-project-flow/references/coordination.md", "skills/upgrade-project-flow/references/file-transaction.md"):
+        for relative in ("README.md", "docs/TEST_CASES.md", "templates/PROJECT_PLAN.md", "templates/PROJECT_STATE.md", "skills/bootstrap-project-flow/SKILL.md", "skills/bootstrap-project-flow/references/native-tools.md", "skills/unit-test-tsv/SKILL.md", "skills/code-review/SKILL.md", "skills/drawio-review/SKILL.md", "skills/guided-coding/SKILL.md", "skills/guided-coding/references/code-structure-template.md", "skills/upgrade-project-flow/SKILL.md", "skills/upgrade-project-flow/references/coordination.md", "skills/upgrade-project-flow/references/file-transaction.md"):
             validate_markdown(plugin_input(relative, "delivery Markdown"), relative)
     for relative in retired_paths:
         if target.path(relative).exists():
@@ -1561,6 +1618,7 @@ class Upgrade:
         if not installed_version:
             fail("Manifest workflow_version is missing")
         old_entries = self.entries if installed_version == self.version else baseline_contract(installed_version)
+        baseline_directory = "baselines/" + installed_version
         old_by_path = {item["path"]: item for item in old_entries}
         introduced = self.current_paths - set(old_by_path)
         removed = {path: item for path, item in old_by_path.items() if path not in self.current_paths}
@@ -1580,6 +1638,19 @@ class Upgrade:
                 manifest_entries[path] = item
             if set(manifest_entries) != set(old_by_path):
                 fail("Manifest managed paths do not match version contract")
+            if installed_version == "0.17.0" and installed_version != self.version:
+                for variant in BASELINE_VARIANTS_0170:
+                    variant_entries = baseline_variant_contract(installed_version, variant, old_entries)
+                    if all(
+                        manifest_entries[entry["path"]].get("baseline_hash")
+                        == digest_text(render(
+                            read_text(plugin_input(variant + "/" + entry["path"], "variant baseline")),
+                            entry["render"],
+                            project_name,
+                        ))
+                        for entry in variant_entries
+                    ):
+                        baseline_directory = variant
             for path, item in manifest_entries.items():
                 contract = old_by_path[path]
                 if not re.fullmatch(r"sha256:[0-9a-f]{64}", str(item.get("baseline_hash", ""))):
@@ -1587,7 +1658,7 @@ class Upgrade:
                 if (item.get("source"), item.get("policy")) != (contract["source"], contract["policy"]):
                     fail("Manifest source or policy mismatch for " + path)
                 if installed_version != self.version:
-                    baseline = plugin_input("baselines/" + installed_version + "/" + path, "baseline " + path)
+                    baseline = plugin_input(baseline_directory + "/" + path, "baseline " + path)
                     expected = digest_text(render(read_text(baseline), contract["render"], project_name))
                     if item["baseline_hash"] != expected:
                         fail("Manifest baseline hash mismatch for " + path)
@@ -1606,7 +1677,7 @@ class Upgrade:
                 base_text = None
             else:
                 old = old_by_path[relative]
-                baseline = plugin_input("baselines/" + installed_version + "/" + relative, "baseline " + relative)
+                baseline = plugin_input(baseline_directory + "/" + relative, "baseline " + relative)
                 base_text = render(read_text(baseline), old["render"], project_name)
             base_hash = digest_text(base_text) if base_text is not None else None
             if manifest_entries.get(relative, {}).get("baseline_hash") not in (None, base_hash):
@@ -1640,7 +1711,7 @@ class Upgrade:
             live = self.target.path(relative)
             if live.exists() and (is_reparse(live.lstat()) or not live.is_file()):
                 fail("Retired target is not a regular file: " + relative)
-            baseline = plugin_input("baselines/" + installed_version + "/" + relative, "removed baseline")
+            baseline = plugin_input(baseline_directory + "/" + relative, "removed baseline")
             base_text = render(read_text(baseline), entry["render"], project_name)
             live_text = read_text(live, relative) if live.is_file() else None
             plans.append(dict(entry, ownership="plugin", conflict_resolution="retire", action="DELETE" if live.is_file() else "REMOVE_NOOP", base_hash=digest_text(base_text), live_hash=digest_text(live_text) if live_text is not None else None, new_hash=None, base_text=base_text, live_text=live_text, new_text=None, applied_text=None, is_removed=True))

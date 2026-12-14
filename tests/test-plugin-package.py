@@ -18,7 +18,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BUNDLED_SKILLS = ("grilling", "grill-me", "drawio-review", "guided-coding")
+BUNDLED_SKILLS = ("grilling", "grill-me", "drawio-review", "guided-coding", "code-review", "unit-test-tsv")
 parser = argparse.ArgumentParser(add_help=False)
 parser.add_argument("--engine", choices=("powershell", "posix"),
                     default="powershell" if os.name == "nt" else "posix")
@@ -37,7 +37,7 @@ class PluginPackageTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.package = Path(temporary.name) / "plugin"
         self.package.mkdir()
-        for relative in (".agents", ".codex-plugin", "baselines", "docs", "scripts",
+        for relative in (".agents", ".codex-plugin", "baselines", "baseline-variants", "docs", "scripts",
                          "skills", "hooks", "templates", "third_party", "AGENTS.md",
                          "README.md", "VERSION", "managed-files.json"):
             source = ROOT / relative
@@ -69,6 +69,37 @@ class PluginPackageTests(unittest.TestCase):
     def test_complete_package_is_valid(self):
         result = self.validate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_mcu_baseline_variant_is_checked_in_source_package(self):
+        variant = self.package / "baseline-variants/0.17.0-mcu"
+        agents = variant / "AGENTS.md"
+        original = agents.read_bytes()
+        with self.subTest(change="missing template"):
+            agents.unlink()
+            try:
+                self.require_rejected("AGENTS.md")
+            finally:
+                agents.write_bytes(original)
+        with self.subTest(change="damaged template"):
+            agents.write_bytes(original + b"\nchanged\n")
+            try:
+                self.require_rejected("Baseline content hash mismatch for AGENTS.md")
+            finally:
+                agents.write_bytes(original)
+        with self.subTest(change="extra file"):
+            extra = variant / "unexpected.txt"
+            extra.touch()
+            try:
+                self.require_rejected("baseline variant tree" if OPTIONS.engine == "powershell" else "Baseline variant tree")
+            finally:
+                extra.unlink()
+        with self.subTest(change="different contract"):
+            metadata = variant / "managed-files.json"
+            original = metadata.read_bytes()
+            variant_contract = json.loads(original)
+            variant_contract["files"][0]["render"] = "none"
+            metadata.write_text(json.dumps(variant_contract), encoding="utf-8")
+            self.require_rejected("Baseline variant contract differs from canonical")
 
     def test_upstream_provenance_matches_bundled_bytes(self):
         provenance = json.loads((self.package / "third_party/mattpocock-skills/provenance.json").read_text(encoding="utf-8"))
@@ -104,6 +135,61 @@ class PluginPackageTests(unittest.TestCase):
         path = self.package / "skills/bootstrap-project-flow/references/native-tools.md"
         path.unlink()
         self.require_rejected("skill-files" if OPTIONS.engine == "powershell" else "expected Skill files")
+
+    def test_code_review_contract_rejects_unsafe_lifecycle_changes(self):
+        path = self.package / ".agents/workflow.json"
+        original = path.read_bytes()
+        for field, value in (
+            ("trigger", "automatic"),
+            ("max_active_per_request", 2),
+            ("occupies_slot", False),
+            ("unknown_creation", "retry_new"),
+            ("freeze", "none"),
+            ("reviewer_actions", ["read", "modify"]),
+            ("dimensions", ["correctness"]),
+            ("report_fields", ["severity", "title", "description", "dimension"]),
+            ("acceptance", "reviewer_automatic"),
+        ):
+            with self.subTest(field=field):
+                workflow = json.loads(original)
+                workflow["code_review"][field] = value
+                path.write_text(json.dumps(workflow, ensure_ascii=False), encoding="utf-8")
+                try:
+                    self.require_rejected("code-review" if OPTIONS.engine == "powershell" else "code review contract")
+                finally:
+                    path.write_bytes(original)
+
+    def test_unit_test_tsv_contract_rejects_invalid_format_and_execution(self):
+        path = self.package / ".agents/workflow.json"
+        original = path.read_bytes()
+        for field, value in (
+            ("trigger", "automatic"),
+            ("columns", ["用例编号（Test ID）", "用例名称（Test Name）"]),
+            ("format", "excel_workbook"),
+            ("ordering", "unsorted"),
+            ("missing_requirement", "drop_empty_last_column"),
+            ("automatic_test_execution", True),
+        ):
+            with self.subTest(field=field):
+                workflow = json.loads(original)
+                workflow["unit_test_tsv"][field] = value
+                path.write_text(json.dumps(workflow, ensure_ascii=False), encoding="utf-8")
+                try:
+                    self.require_rejected("unit-test-tsv" if OPTIONS.engine == "powershell" else "unit test TSV contract")
+                finally:
+                    path.write_bytes(original)
+
+    def test_unit_test_tsv_example_uses_real_tabs_and_exact_columns(self):
+        workflow = json.loads((self.package / ".agents/workflow.json").read_text(encoding="utf-8"))
+        skill = (self.package / "skills/unit-test-tsv/SKILL.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"^```tsv\n(.*?)\n```$", skill, re.M | re.S)
+        self.assertEqual(len(blocks), 1)
+        rows = [line.split("\t") for line in blocks[0].splitlines()]
+        self.assertGreater(len(rows), 1)
+        self.assertEqual(rows[0], workflow["unit_test_tsv"]["columns"])
+        self.assertTrue(all(len(row) == 7 for row in rows))
+        ids = [row[0] for row in rows[1:]]
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_code_structure_template_is_required(self):
         path = self.package / "skills/guided-coding/references/code-structure-template.md"

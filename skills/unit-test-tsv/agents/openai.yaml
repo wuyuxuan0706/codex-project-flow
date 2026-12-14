@@ -1,0 +1,3 @@
+interface:
+  display_name: "单元测试用例 TSV"
+  short_description: "依据需求和实际代码生成七列单元测试清单，可直接粘贴到钉钉表格"

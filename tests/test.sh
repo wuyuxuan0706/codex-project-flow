@@ -285,6 +285,8 @@ reject_contract_mutation() {
 import json,pathlib,sys
 path=pathlib.Path(sys.argv[1]);value=json.loads(path.read_text(encoding="utf-8"));kind=sys.argv[2]
 mutations={
+ "bootstrap_unarchive":lambda: value["bootstrap"].__setitem__("unarchive","unarchive_existing_hub"),
+ "bootstrap_planning":lambda: value["bootstrap"].__setitem__("planning_discovery","accept_first_page"),
  "role":lambda: value["upgrade"].__setitem__("transaction_task_role","coordinator_only"),
  "upgrade_owner":lambda: value["upgrade"].__setitem__("post_handoff_owner","hub"),
  "barrier_owner":lambda: value["upgrade"].__setitem__("barrier_owner","hub"),
@@ -343,6 +345,8 @@ PY
   fi
   printf '%s\n' "$contract_error" | grep -Fq "$expected"
 }
+reject_contract_mutation bootstrap_unarchive 'bootstrap unarchive rule'
+reject_contract_mutation bootstrap_planning 'bootstrap planning discovery'
 reject_contract_mutation role 'transaction task role'
 reject_contract_mutation upgrade_owner 'upgrade post-handoff owner'
 reject_contract_mutation barrier_owner 'upgrade barrier owner'
@@ -416,7 +420,7 @@ root=pathlib.Path(sys.argv[1])/"baselines"
 print(" ".join(sorted((p.name for p in root.iterdir() if p.is_dir()),key=lambda x:tuple(map(int,x.split("."))))))
 PY
 )
-[ "$versions" = "0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0 0.16.0" ]
+[ "$versions" = "0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0 0.16.0 0.17.0 0.18.0" ]
 for version in $versions; do
   root="$tmp/plan-$version"
   fixture "$version" "plan-$version"
@@ -437,7 +441,7 @@ set -e
 [ "$unsupported_status" -ne 0 ]
 printf '%s\n' "$unsupported_error" | grep -Fq 'No supported migration from 0.8.2'
 
-for patch_version in 0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0 0.16.0; do
+for patch_version in 0.8.3 0.9.0 0.9.1 0.10.0 0.11.0 0.12.0 0.13.0 0.14.0 0.14.1 0.14.2 0.14.3 0.14.4 0.15.0 0.16.0 0.17.0 0.18.0; do
 patch_upgrade="$tmp/patch-upgrade-$patch_version"
 fixture "$patch_version" "patch-upgrade-$patch_version"
 printf '# Custom plan\n\n## 目标\n\n保留计划。\n\n## 总体进度\n\n0%%\n\n## 任务步骤\n\n- [ ] S01 | 保留\n' > "$patch_upgrade/docs/PROJECT_PLAN.md"
@@ -870,7 +874,7 @@ for document_contract in '"default_extension": ".md"' '"standalone_cover": false
  grep -Fq "$document_contract" "$repo/.agents/workflow.json"
 done
 if grep -Fq '"review"' "$repo/.agents/workflow.json"; then echo "retired document review contract remains" >&2; exit 1; fi
-for bootstrap_contract in '"registry_path": ".project-flow/hub.json"' '"lock_path": ".project-flow/bootstrap.lock"' '"fast_path": "registry_targeted_read"' '"recovery_path": "exhaustive_metadata_on_exception"' '"title_identity": "saved_project_binding_plus_mutation_thread"' '"unarchive": "only_when_explicitly_archived"' '"lock_inspect": "validated_read_only"' '"existing_lock": "inspect_then_recover_or_stop"' '"claim_title": "[cpf-claim] <shortClaimId>"';do
+for bootstrap_contract in '"registry_path": ".project-flow/hub.json"' '"lock_path": ".project-flow/bootstrap.lock"' '"fast_path": "registry_targeted_read_then_best_effort_visible_candidates_when_absent"' '"recovery_path": "exhaustive_metadata_only_for_unresolved_identity"' '"title_identity": "saved_project_binding_plus_mutation_thread"' '"unarchive": "never_unarchive_hub"' '"archived_hub": "exact_native_archive_then_owner_token_cas_without_old_chat_mutation"' '"planning_discovery": "complete_same_host_paged_history_pinned_and_archived_or_stop"' '"lock_inspect": "validated_read_only"' '"existing_lock": "inspect_then_recover_or_stop"' '"claim_title": "[cpf-claim] <shortClaimId>"';do
  grep -Fq "$bootstrap_contract" "$repo/.agents/workflow.json"
 done
 "$python_cmd" - "$repo/.agents/workflow.json" <<'PY'

@@ -22,6 +22,7 @@ CREATION_RULES = [
     ".agents/WORKFLOW_PROTOCOL.md",
     "skills/bootstrap-project-flow/SKILL.md",
     "skills/upgrade-project-flow/SKILL.md",
+    "skills/code-review/SKILL.md",
 ]
 
 

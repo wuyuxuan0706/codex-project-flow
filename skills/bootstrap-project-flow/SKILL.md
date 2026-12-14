@@ -7,7 +7,7 @@ description: Install codex-project-flow into the invoking task's exact saved loc
 
 Install codex-project-flow into the exact saved local project that owns the invoking task. Establish exactly one permanent coordination-only hub and one durable, user-visible planning chat. Bootstrap authorization covers both identities and the managed install plan; it does not authorize project implementation.
 
-Normal bootstrap claims the current task as hub. Create another hub only when the user explicitly requests a separate hub. Replace a registered hub only when the user explicitly authorizes this current task to replace that exact inactive hub through the replacement procedure.
+Normal bootstrap reuses a verified non-archived same-project hub or claims the current task. It never wakes an archived hub. A registered hub verified as archived is retired and may be succeeded by the invoking task under Bootstrap authorization via **Archived registered hub**. Replacing a non-archived registered hub still requires explicit authorization for that exact inactive hub. A separate new hub chat still requires an explicit request.
 
 All visible task creation omits `model` and `thinking` and follows Codex defaults. Verified upgrade apply has its own durable cold-start hub-refresh route in the Upgrade Skill, separate from this current-task adoption. An upgrade-created waiting hub reads that intent and waits for exact handoff and barrier release instead of running normal bootstrap or ensuring planning.
 
@@ -62,7 +62,7 @@ Use PowerShell parameter spelling on Windows and POSIX spelling elsewhere. Invok
 
 The invoking saved-project context supplies the authoritative canonical root and host. Obtain the exact opaque `projectId` and project name from the native lookup; when context supplies an ID as well, require an exact match as specified in the preflight. A project ID may use a native form such as `local-*`; do not require UUID syntax. Before any `create_thread`, call `list_projects` and require exactly one saved project with that exact ID and canonical path; pass that returned project ID. A task result may omit project fields after this binding and an exact task identity are established; omission is neutral. Any explicit complete contradiction fails closed.
 
-For native task discovery, `list_threads` has no pagination cursor. Request a limit no greater than 50 and treat the result as complete only when the returned non-pinned count is strictly below the requested limit and every reported unavailable host/source collection is empty; equality with the limit is incomplete. Its pinned collection is complete by contract. Exhaust archived tasks by following every `list_archived_threads` cursor until the returned cursor is null, again requiring no unavailable source. Never invent a `hasMore` field or a cursor the tool does not expose.
+Follow the two discovery scopes in [references/native-tools.md](references/native-tools.md#bootstrap-discovery-scopes). The visible hub candidate lookup is deliberately not exhaustive. Planning creation and unresolved claim recovery still require complete metadata; when recent ordinary results reach the limit, exhaust native same-host non-archived history using its documented cursor. Neither a full page nor a failed query proves absence.
 
 A copied project has a new identity and must not reuse source registry, lock, hub, planning identity, or title evidence. Foreign or mismatched state is recovery evidence only.
 
@@ -84,20 +84,22 @@ Authorization remains limited to engine-managed paths, helper-managed planning/m
 
 ### Valid hub registry
 
-Acquire the lock bound to the registered hub ID, then target-read only that task with outputs omitted. Require accessibility and exact project binding when present. Repair canonical title, pin, or explicit archived state only when needed. Commit the identical binding with `hub-write`, release the lock, and do not enumerate tasks on this hub fast path.
+Target-read only the exact registered task with outputs omitted. Require accessibility and no project-binding contradiction. Verified archival routes to **Archived registered hub**, never to unarchive. Errors, inaccessible results, corrupted registration or unknown archival status are not absence and cannot authorize a new hub. For a verified non-archived task, use the existing lock-bound `hub-write` fast path to repair its own title or pin if needed. Do not enumerate historical hubs.
 
 If the invoking task is not the registered hub, report the registered ID and stop unless exact current-task replacement was explicitly authorized.
 
 After the hub fast path, ensure the planning chat as described under **Planning chat**. A reusable planning registry remains a targeted fast path. Only the need to create or recover an unresolved planning identity triggers exhaustive slot and upgrade-barrier discovery.
 
-### Fresh project
+### Missing hub registry
 
-Use this path only when `probe` reports unmanaged and no hub registry or lock/recovery evidence exists.
+Inspect any existing lock or interrupted creation evidence first; recover that claim or stop. With a truly absent registry and no pending claim, check available recent and pinned metadata for exact same-project, non-archived hub candidates. On a successful lookup, the ordinary page may be full: this candidate search is best effort, not a proof of historical absence. Read only plausible candidates and require native project binding and verifiable hub identity, not title alone. One verified hub is reused and directed to finish registration in that same task; no second hub is claimed. Multiple verified candidates, ambiguous plausible candidates, lookup errors or source unavailability stop. Do not touch archived candidates.
+
+With no usable visible candidate, claim the current task under the atomic owner lock. Recheck registry absence and pending-claim state after acquiring it; if a competing claim or registry appeared, stop or follow that exact identity. The user accepts that an unregistered older hub beyond the visible results might still exist. For an unmanaged project use the install route below. If already managed, require a valid, matching installation and use the same owner and current-task claim without reinstalling; conflicts or incomplete installation stop.
 
 1. Treat the engine install plan, including managed Markdown and project-memory files, as the exact write scope.
 2. Acquire the bootstrap lock once with phase `installing`. If a lock appeared, inspect it instead of retrying.
 3. Apply the short claim title, require the current real ID and exact title, and immediately bind it with `bootstrap-lock-renew`.
-4. Run `install`, then bounded runtime `validate`.
+4. Run `install` only for an unmanaged project, then bounded runtime `validate`; on the already-managed branch validate without reinstalling.
 5. Renew the owner, set the canonical title, pin the current task, write the create-only hub registry, and release the lock.
 6. Ensure the planning chat. Report completion only with a durably bound real/queued identity. A closed pre-begin gate leaves no registry and is reported as pending; an abnormal post-begin outcome leaves one recoverable creating intent.
 
@@ -114,13 +116,21 @@ The planning chat is separate from the hub and occupies one of `tasks.max_active
 For every ensure or recovery attempt, first call helper `read` to load both business files and the planning registry. If state records an unresolved planning continuation, recover that exact intent and successor through the deployed protocol before normal ensure; never create another chat or unarchive the old predecessor. `planning-continue` advances the one registry by exact predecessor/token/generation CAS after successor identity persistence and before predecessor archive. A continued registry points to its current real/queued chat; verify its preserved root planning key and raw rotation chain, not a first-line planning-key assumption.
 
 1. If a registry exists in state `bound`, target-read the exact real task. When it is explicitly archived, keep it archived if the existing plan is valid, complete, and explicitly user-confirmed in state or trusted original human evidence; file format alone is not confirmation. Unarchive that exact task only when Bootstrap is explicitly restoring planning discussion and decisions/confirmation are missing or the user asked to revise it. Preserve useful existing content and ask only for missing decisions or confirmation, rather than restarting planning. If state is `queued`, recover only that client identity and call `planning-resolve` after its one real task materializes. If state is `creating`, exhaustively discover only an exact same-project task whose raw first line contains the matching planning key and creation token, then bind its unique real or queued identity. Existing registry states never authorize another create; zero, multiple, incomplete, or unknown matches stop.
-2. If no planning registry exists, perform exact `list_projects` lookup, then exhaust complete ordinary/pinned/archived metadata under the native completeness rules above. Target-read ambiguous upgrade candidates and raw barrier messages. Require no provisional/active barrier, fewer than five occupied slots, and complete task-management capability. A closed or uncertain gate stops with no planning registry or creation intent.
+2. If no planning registry exists, perform exact `list_projects` lookup, then exhaust complete ordinary/pinned/archived metadata under the native completeness rules above. Check for existing same-project planning identity evidence even beyond the first page; if found, stop new creation until that exact identity is reconciled by the supported recovery path. Target-read ambiguous upgrade candidates and raw barrier messages. Require no provisional/active barrier, fewer than five occupied slots, and complete task-management capability. A closed or uncertain gate stops with no planning registry or creation intent.
 3. Immediately after the open gate is proved, call `planning-begin`. Require `action=create`, preserve its token, and in the same contiguous sequence call `create_thread` exactly once with the raw planning key first line. Bind a returned real `threadId` or queued `clientThreadId` immediately. A queued identity occupies a slot and is never passed to ID-only tools.
 4. Any error, incomplete identity, or unknown result after `planning-begin` preserves state `creating`. Later recovery discovers and binds that one attempted identity; it never creates again.
 
 Once usable, the planning chat reads `PROJECT_PLAN` and `PROJECT_STATE` through the helper. It asks only for missing decisions and keeps unknown steps unchecked. Only after the user confirms the goal and steps may it prepare candidate plan/state files and call helper `save-plan` with the exact human confirmation plus both hashes from the latest `read`. This is the only plan-writing path and is not per-document approval. Preserve every accepted step's ID, text, and checkmark; never invent a checked step. For a nonstandard legacy plan, merge useful old information into state and keep every candidate step unchecked because prior acceptance cannot be inferred. CAS conflict requires reread and merge, not overwrite. Later step completion must use helper `accept`; existing valid plan/state are preserved and resumed instead of forcing a new planning cycle.
 
 Task APIs that lack required listing, targeted reading, creation, identity, or mutation evidence fail closed. A title or first-message match alone is not enough to bind planning state.
+
+## Archived registered hub
+
+Require exact native archive evidence for the registered ID on this saved project's host and no binding contradiction. Idle, not loaded, not in the recent list, not found or inaccessible are not archive evidence. Before any change, require usable project installation and a clear upgrade barrier check under the existing rules. Inspect planning first; reconcile any pending creation against the old hub without re-creating. Preserve plan and project state.
+
+Use the current-task replacement engine, exact prior hub ID/raw registry token and owner lock. Before prepare, record the complete normal replacement key in the current chat with a separate exact line `Bootstrap replacement mode: already_archived` and retain native archive evidence. Recovery must authenticate that same intent and owner, not infer the mode from a later observation. Once the exact replacement lock is prepared, renew and recheck the old ID's archived status before commit. On any uncertainty retain the recoverable claim and stop.
+
+After commit verify the new title, pin and registry, then reverify that the old exact ID remains archived. Archive is already the retirement evidence for this route: do not call title, pin/unpin, archive, unarchive or message operations on that old task. Before releasing the owner lock, use the existing planning-rebind proof and helper for any already-registered planning identity, preserving token and generation. Confirm the new planning binding by readback; if it fails, retain the lock and resume the same attempt. Do not create planning while the replacement lock is held. Only after those checks use the existing replacement-retired release confirmation; then resume normal planning ensure. Do not dispatch from the new hub before completion. If the archive evidence is lost, do not silently switch to the manual replacement route.
 
 ## Explicit current-task hub replacement
 
@@ -139,7 +149,7 @@ If retirement fails after commit, preserve the new registry and replacement lock
 
 ## Exceptional hub recovery
 
-Enumerate every ordinary, pinned, and archived metadata page only for missing/invalid/mismatched registry, inaccessible registered task, authenticated stale-lock reconciliation, or partial claim mutation. Merge only exact IDs, filter exact `projectId`, and read history only for affected candidates with outputs omitted.
+Use complete metadata for authenticated unresolved identity such as stale-lock reconciliation, partial claim mutation or targeted diagnosis of a broken binding, not to prove historical absence on the normal missing-registry path. A corrupted registry or inaccessible registered task never authorizes automatic create or overwrite. Merge only exact IDs, filter exact `projectId`, and read history only for affected candidates with outputs omitted.
 
 For a stale bound lock, recover only its identical inactive task using the exact old owner and `renewedAt`. For a stale unbound install lock, derive the exact short claim title and complete discovery. One inactive exact candidate may be recovered; active, multiple, contradictory, or incomplete evidence stops.
 

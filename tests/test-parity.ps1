@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$BaselineVersion = "0.8.3",
+    [switch]$LocalR1,
+    [switch]$Mcu,
     [switch]$RequirePosix
 )
 
@@ -10,6 +12,29 @@ $psEngine = Join-Path $repo "scripts/project-flow.ps1"
 $shEngine = (Join-Path $repo "scripts/project-flow.sh").Replace("\", "/")
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("codex-project-flow-parity-" + [guid]::NewGuid().ToString("N"))
 $utf8 = [Text.UTF8Encoding]::new($false)
+if ($LocalR1 -and $Mcu) { throw "Select only one baseline variant" }
+if (($LocalR1 -or $Mcu) -and $BaselineVersion -ne "0.17.0") { throw "Baseline variants require baseline 0.17.0" }
+$baselineDirectory = if ($Mcu) {
+    "baseline-variants/0.17.0-mcu"
+} elseif ($LocalR1) {
+    "baseline-variants/0.17.0-local-r1"
+} else {
+    "baselines/$BaselineVersion"
+}
+$baselineRoot = Join-Path $repo $baselineDirectory
+$memoryPaths = @("docs/PROJECT_PLAN.md", "docs/PROJECT_STATE.md")
+
+# Rendered source hashes from the manifest recorded by transaction 20261113T010550Z-5672-ac76814c.
+$mcuBaselineHashes = @{
+    "AGENTS.md" = "sha256:a545fd5b0968eb46cd799df2d394d64f1b7b7c8566ae6b8b1f9623edbd3dbd35"
+    ".agents/workflow.json" = "sha256:02dfa1392c3dc2c2de2b6eca907824ad2ae58331bd046d15bdc0b02dda94b2cd"
+    ".agents/WORKFLOW_PROTOCOL.md" = "sha256:2a9025fd3550672dc5e1702d7c109e58ae4fee69de3a6454a184074f59026b9e"
+    ".agents/skills/project-workflow-manager/SKILL.md" = "sha256:7b97922c67c1f63001c99d669108df048f54e772bebf9f6eb8060fca4e061ed6"
+    ".agents/skills/project-workflow-manager/agents/openai.yaml" = "sha256:624e0679a6a6d91906dd8fff22e0aa59280fab1064e0c5f36918ea905997ff75"
+    "docs/PROJECT_STATE.md" = "sha256:9b374af86435e9d5bb1fe0b6c05c2aba4fa819f2f4fe4aabc0440819d2026a36"
+    "docs/PROJECT_PLAN.md" = "sha256:41678e9d21d75e052ce1f5cb0bf4abaf62e2ff16ce9b68ab0d7f8924c80b9b35"
+    ".agents/skills/project-workflow-manager/scripts/project-memory.py" = "sha256:930593e400df24848f7dcc1150cb6599dc03ebc050e736922b9dd236dc8a6f8e"
+}
 
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -257,23 +282,34 @@ function Assert-OrdinaryLockFile([string]$Path) {
     Assert-True ($item.Length -ge 1) "Transaction lock is empty"
 }
 
-function New-HistoricalFixture([string]$Root, [string]$Version, [string]$ProjectName) {
+function New-HistoricalFixture([string]$Root, [string]$Version, [string]$ProjectName, [hashtable]$ExpectedHashes) {
     [IO.Directory]::CreateDirectory($Root) | Out-Null
-    $baselineRoot = Join-Path $repo "baselines/$Version"
     $metadataPath = Join-Path $baselineRoot "managed-files.json"
     Assert-True (Test-Path -LiteralPath $metadataPath -PathType Leaf) "Missing historical baseline: $Version"
     $metadata = Get-Content -Raw -Encoding UTF8 -LiteralPath $metadataPath | ConvertFrom-Json
+    if ($ExpectedHashes) {
+        $expectedPaths = @($ExpectedHashes.Keys | Sort-Object)
+        $actualPaths = @($metadata.files.path | Sort-Object)
+        Assert-True ((Get-CanonicalJson $actualPaths) -ceq (Get-CanonicalJson $expectedPaths)) "Fixture paths differ from the historical MCU manifest"
+    }
     $records = [Collections.Generic.List[object]]::new()
     foreach ($entry in @($metadata.files)) {
-        $source = Join-Path $baselineRoot ([string]$entry.path)
-        Assert-True (Test-Path -LiteralPath $source -PathType Leaf) "Missing baseline file: $Version/$($entry.path)"
+        $relative = [string]$entry.path
+        $source = Join-Path $baselineRoot $relative
+        Assert-True (Test-Path -LiteralPath $source -PathType Leaf) "Missing baseline file: $Version/$relative"
         $rendered = Render-Text (Read-NormalizedText $source) ([string]$entry.render) $ProjectName
-        Write-Utf8 (Join-Path $Root ([string]$entry.path)) $rendered
+        $renderedHash = Get-TextHash $rendered
+        $baselineHash = $renderedHash
+        if ($ExpectedHashes) {
+            $baselineHash = $ExpectedHashes[$relative]
+            Assert-True ($renderedHash -ceq $baselineHash) "MCU fixture does not match the historical manifest hash for $relative"
+        }
+        Write-Utf8 (Join-Path $Root $relative) $rendered
         $records.Add([ordered]@{
-            path = [string]$entry.path
+            path = $relative
             source = [string]$entry.source
             policy = [string]$entry.policy
-            baseline_hash = Get-TextHash $rendered
+            baseline_hash = $baselineHash
         })
     }
     $manifest = [ordered]@{
@@ -285,6 +321,30 @@ function New-HistoricalFixture([string]$Root, [string]$Version, [string]$Project
         files = $records.ToArray()
     }
     Write-Utf8 (Join-Path $Root ".project-flow/manifest.json") (($manifest | ConvertTo-Json -Depth 20) + "`n")
+}
+
+function Set-McuFixtureMemory([string]$Root) {
+    $plan = @'
+# 项目计划书
+
+## 目标
+
+- 兼容性验证夹具。
+
+## 总体进度
+
+- 已验收：0 / 1 个步骤。
+
+## 任务步骤
+
+- [ ] S01 | 验证升级计划。
+'@
+    $plan = $plan.Replace("`r`n", "`n").Replace("`n", "`r`n") + "`r`n"
+    Write-Utf8 (Join-Path $Root "docs/PROJECT_PLAN.md") $plan
+
+    $statePath = Join-Path $Root "docs/PROJECT_STATE.md"
+    $state = (Read-NormalizedText $statePath) + "`n## 回归检查点`n`n- 已记录兼容性验证夹具。`n"
+    Write-Utf8 $statePath ($state.Replace("`n", "`r`n"))
 }
 
 function Get-PlanActions([string]$Output) {
@@ -380,13 +440,63 @@ if ($null -eq $runtime) {
 
 try {
     [IO.Directory]::CreateDirectory($temp) | Out-Null
-    $baselinePath = Join-Path $repo "baselines/$BaselineVersion/managed-files.json"
+    $baselinePath = Join-Path $baselineRoot "managed-files.json"
     Assert-True (Test-Path -LiteralPath $baselinePath -PathType Leaf) "Unknown baseline version: $BaselineVersion"
     $managed = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $repo "managed-files.json") | ConvertFrom-Json
     $psRoot = Join-Path $temp "powershell"
     $posixRoot = Join-Path $temp "posix"
-    New-HistoricalFixture $psRoot $BaselineVersion "ParityProject"
-    New-HistoricalFixture $posixRoot $BaselineVersion "ParityProject"
+    if ($Mcu) {
+        $mcuProjectName = "FPM-PLC-MCU"
+        foreach ($fixtureRoot in @($psRoot, $posixRoot)) {
+            New-HistoricalFixture $fixtureRoot $BaselineVersion $mcuProjectName $mcuBaselineHashes
+            Set-McuFixtureMemory $fixtureRoot
+        }
+
+        $badRoot = Join-Path $temp "mcu-invalid-baseline-hash"
+        New-HistoricalFixture $badRoot $BaselineVersion $mcuProjectName $mcuBaselineHashes
+        Set-McuFixtureMemory $badRoot
+        $badManifestPath = Join-Path $badRoot ".project-flow/manifest.json"
+        $badManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $badManifestPath | ConvertFrom-Json
+        $badHash = Get-TextHash "Invalid MCU baseline for parity regression"
+        foreach ($knownBaseline in @("baselines/0.17.0", "baseline-variants/0.17.0-local-r1", $baselineDirectory)) {
+            $knownAgents = Read-NormalizedText (Join-Path $repo "$knownBaseline/AGENTS.md")
+            $knownHash = Get-TextHash (Render-Text $knownAgents "project_name" $mcuProjectName)
+            Assert-True ($knownHash -cne $badHash) "Negative test hash matches the AGENTS.md hash in $knownBaseline"
+        }
+        ($badManifest.files | Where-Object { $_.path -ceq "AGENTS.md" }).baseline_hash = $badHash
+        Write-Utf8 $badManifestPath (($badManifest | ConvertTo-Json -Depth 20) + "`n")
+        $badBefore = Get-RollbackTree $badRoot
+        $psBad = Invoke-PowerShellEngine "plan" $badRoot
+        Assert-True ($psBad.ExitCode -ne 0) "PowerShell accepted a changed MCU baseline hash"
+        # When no variant matches, the canonical comparison can report a different path first.
+        $psBadOutput = ($psBad.StdOut + $psBad.StdErr) -replace '\s+', ' '
+        Assert-True ($psBadOutput -match 'Manifest baseline hash does not match the immutable baseline for ') "PowerShell did not report a baseline hash mismatch: $($psBad.StdErr)"
+        Assert-True ((Get-CanonicalJson $badBefore) -ceq (Get-CanonicalJson (Get-RollbackTree $badRoot))) "PowerShell rejection changed the MCU fixture"
+
+        $posixBad = Invoke-Posix $runtime "plan" $badRoot
+        Assert-True ($posixBad.ExitCode -ne 0) "POSIX accepted a changed MCU baseline hash"
+        Assert-True (($posixBad.StdOut + $posixBad.StdErr) -match 'Manifest baseline hash mismatch for AGENTS\.md') "POSIX did not report the changed MCU baseline hash: $($posixBad.StdErr)"
+        Assert-True ((Get-CanonicalJson $badBefore) -ceq (Get-CanonicalJson (Get-RollbackTree $badRoot))) "POSIX rejection changed the MCU fixture"
+    } else {
+        New-HistoricalFixture $psRoot $BaselineVersion "ParityProject"
+        New-HistoricalFixture $posixRoot $BaselineVersion "ParityProject"
+    }
+    if ($LocalR1) {
+        $mixedRoot = Join-Path $temp "mixed-unrecognized-variant"
+        New-HistoricalFixture $mixedRoot $BaselineVersion "ParityMixed"
+        $mixedManifestPath = Join-Path $mixedRoot ".project-flow/manifest.json"
+        $mixedManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $mixedManifestPath | ConvertFrom-Json
+        $canonicalAgents = Render-Text (Read-NormalizedText (Join-Path $repo "baselines/0.17.0/AGENTS.md")) "project_name" "ParityMixed"
+        $agentsRecord = $mixedManifest.files | Where-Object { $_.path -eq "AGENTS.md" }
+        Assert-True ($agentsRecord.baseline_hash -ne (Get-TextHash $canonicalAgents)) "Variant must differ from canonical AGENTS baseline"
+        $agentsRecord.baseline_hash = Get-TextHash $canonicalAgents
+        Write-Utf8 $mixedManifestPath (($mixedManifest | ConvertTo-Json -Depth 20) + "`n")
+        $beforeMixed = Get-RollbackTree $mixedRoot
+        $psMixed = Invoke-PowerShellEngine "plan" $mixedRoot
+        $posixMixed = Invoke-Posix $runtime "plan" $mixedRoot
+        Assert-True ($psMixed.ExitCode -ne 0 -and $posixMixed.ExitCode -ne 0) "Mixed 0.17.0 baselines must not be accepted"
+        Assert-True ((Get-CanonicalJson $beforeMixed) -ceq (Get-CanonicalJson (Get-RollbackTree $mixedRoot))) "Mixed baseline rejection changed the project"
+    }
     $psBefore = Get-RollbackTree $psRoot
     $posixBefore = Get-RollbackTree $posixRoot
     Assert-True ((Get-CanonicalJson $psBefore) -ceq (Get-CanonicalJson $posixBefore)) "Fixtures are not identical before execution"
@@ -504,6 +614,18 @@ try {
     $posixActions = Get-PlanActions $posixPlan.StdOut
     Assert-True ($psActions.Count -gt 0) "PowerShell plan contained no actions"
     Assert-True ((Get-CanonicalJson $psActions) -ceq (Get-CanonicalJson $posixActions)) "Normalized plan action sets differ"
+    if ($BaselineVersion -eq "0.17.0") {
+        $plannedPaths = @($psActions | ForEach-Object { ($_ -split '\|', 3)[2] } | Sort-Object)
+        $managedPaths = @($managed.files.path | Sort-Object)
+        Assert-True ($psActions.Count -eq 8) "Expected eight plan actions for $baselineDirectory, got $($psActions.Count)"
+        Assert-True ((Get-CanonicalJson $plannedPaths) -ceq (Get-CanonicalJson $managedPaths)) "Plan actions do not cover every managed path exactly once"
+        Assert-True (-not ($psActions -match '^CONFLICT\|')) "Unexpected upgrade conflict for $baselineDirectory"
+    }
+    if ($Mcu) {
+        foreach ($path in $memoryPaths) {
+            Assert-True (@($psActions -clike "PRESERVE|seed_once|$path").Count -eq 1) "The MCU plan must preserve $path"
+        }
+    }
     Assert-True ((Get-CanonicalJson $psBefore) -ceq (Get-CanonicalJson (Get-RollbackTree $psRoot))) "PowerShell plan mutated its fixture"
     Assert-True ((Get-CanonicalJson $posixBefore) -ceq (Get-CanonicalJson (Get-RollbackTree $posixRoot))) "POSIX plan mutated its fixture"
 
@@ -517,6 +639,14 @@ try {
     Assert-True $posixMatch.Success "POSIX apply omitted APPLIED transaction evidence"
     $psTransaction = $psMatch.Groups[1].Value
     $posixTransaction = $posixMatch.Groups[1].Value
+    if ($Mcu) {
+        $memoryBefore = @($psBefore | Where-Object { $_.path -cin $memoryPaths })
+        Assert-True ($memoryBefore.Count -eq $memoryPaths.Count) "MCU fixture lacks project memory files"
+        foreach ($fixtureRoot in @($psRoot, $posixRoot)) {
+            $memoryAfter = @(Get-RollbackTree $fixtureRoot | Where-Object { $_.path -cin $memoryPaths })
+            Assert-True ((Get-CanonicalJson $memoryAfter) -ceq (Get-CanonicalJson $memoryBefore)) "MCU apply changed project memory bytes in $fixtureRoot"
+        }
+    }
 
     $psValidate = Invoke-PowerShellEngine "validate" $psRoot
     $posixValidate = Invoke-Posix $runtime "validate" $posixRoot
@@ -557,7 +687,7 @@ try {
     Assert-True ((Get-CanonicalJson $posixBefore) -ceq (Get-CanonicalJson $posixAfter)) "POSIX rollback did not restore its fixture: $(Get-RecordSetDifference $posixBefore $posixAfter)"
     Assert-True ((Get-CanonicalJson $psAfter) -ceq (Get-CanonicalJson $posixAfter)) "Rollback results differ between platforms"
 
-    Write-Host "PASS cross-platform parity: baseline=$BaselineVersion actions=$($psActions.Count) managed=$(@($managed.files).Count) locks=2"
+    Write-Host "PASS cross-platform parity: baseline=$BaselineVersion localR1=$LocalR1 mcu=$Mcu actions=$($psActions.Count) managed=$(@($managed.files).Count) locks=2"
 } finally {
     $resolvedTemp = [IO.Path]::GetFullPath($temp)
     $resolvedSystemTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
